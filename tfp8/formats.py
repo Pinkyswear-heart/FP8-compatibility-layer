@@ -51,7 +51,7 @@ def decode(codes: torch.Tensor, fmt) -> torch.Tensor:
     nrm = torch.ldexp(m + (1 << f.mbits), e - f.bias - f.mbits)
     v = torch.where(e == 0, sub, nrm)
     if f.has_inf:
-        v = torch.where((e == (1 << f.ebits) - 1) & (c & ((1 << f.mbits) - 1) == 0),
+        v = torch.where((e == (1 << f.ebits) - 1) & ((c & ((1 << f.mbits) - 1)) == 0),
                         torch.full_like(v, float("inf")), v)
     v = torch.where(f.is_nan(c), torch.full_like(v, float("nan")), v)
     return torch.where(s == 1, -v, v)
@@ -60,18 +60,35 @@ def decode(codes: torch.Tensor, fmt) -> torch.Tensor:
 _LUT_CACHE = {}
 
 
+def _dev_key(device) -> str:
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is None:
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(d)
+
+
 def lut(fmt, device="cpu") -> torch.Tensor:
     """256-entry fp16 table. Every FP8 value (incl. subnormals, +-0, NaN, inf) is exact in fp16."""
     f = get_format(fmt)
-    key = (f.name, str(device))
+    key = (f.name, _dev_key(device))
     if key not in _LUT_CACHE:
         _LUT_CACHE[key] = decode(torch.arange(256, dtype=torch.uint8), f).half().to(device)
     return _LUT_CACHE[key]
 
 
-def _finite_values(f: Fp8Format) -> torch.Tensor:
-    v = decode(torch.arange(128, dtype=torch.uint8), f).double()  # non-negative codes
-    return v  # indexed by code; NaN/inf entries handled by the encoder
+_FINITE_CACHE = {}
+
+
+def _finite_table(f: Fp8Format, device):
+    """Cached (finite_codes, finite_values_f64) for non-negative FP8 codes on `device`."""
+    key = (f.name, _dev_key(device))
+    if key not in _FINITE_CACHE:
+        table = decode(torch.arange(128, dtype=torch.uint8), f).double()
+        finite = torch.isfinite(table)
+        codes = torch.arange(128, dtype=torch.int64)[finite].to(device)
+        vals = table[finite].to(device)
+        _FINITE_CACHE[key] = (codes, vals)
+    return _FINITE_CACHE[key]
 
 
 def encode(x: torch.Tensor, fmt) -> torch.Tensor:
@@ -80,10 +97,7 @@ def encode(x: torch.Tensor, fmt) -> torch.Tensor:
     f = get_format(fmt)
     xd = x.double()
     ax = xd.abs().clamp(max=f.max_finite)
-    table = _finite_values(f).to(x.device)
-    finite = torch.isfinite(table)
-    codes = torch.arange(128, device=x.device)[finite]
-    vals = table[finite]  # monotone increasing in code
+    codes, vals = _finite_table(f, x.device)  # monotone increasing in code
     hi = torch.searchsorted(vals, ax.reshape(-1).contiguous()).clamp(max=len(vals) - 1)
     lo = (hi - 1).clamp(min=0)
     dlo = ax.reshape(-1) - vals[lo]

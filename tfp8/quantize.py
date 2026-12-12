@@ -5,6 +5,7 @@
 """
 import torch
 
+from . import _ext
 from .formats import get_format
 
 
@@ -16,14 +17,18 @@ def quantize_weight(w: torch.Tensor, fmt="e4m3fn", group_size=None, pow2_scale=T
     """w [N,K] -> (qweight uint8 [N,K], scale f32 [N, K/G], G).
 
     group_size None -> one scale per output channel (G = K).
-    Runs on whatever device w lives on; call it layer by layer so the full-precision model
-    never has to sit in VRAM next to the quantized one.
+    Runs on whatever device w lives on; on CUDA uses a single fused kernel (no full-weight FP32
+    temporary copies) that is bit-identical to the PyTorch reference path below.
     """
     f = get_format(fmt)
+    if w.dim() != 2:
+        raise ValueError(f"quantize_weight expected 2D weight [N, K], got shape {tuple(w.shape)}")
     N, K = w.shape
     G = K if group_size is None else group_size
-    if K % G:
+    if not isinstance(G, int) or isinstance(G, bool) or G <= 0 or (K > 0 and K % G):
         raise ValueError(f"K={K} not divisible by group_size={G}")
+    if w.is_cuda and w.dtype in _ext._TAG and f.name in _ext.FMT_ID and _ext.available():
+        return _ext.quantize_weight_cuda(w, f.name, G, pow2_scale)
     wg = w.float().reshape(N, K // G, G)
     amax = wg.abs().amax(-1)
     s = (amax / f.max_finite).clamp_min(torch.finfo(torch.float32).tiny)

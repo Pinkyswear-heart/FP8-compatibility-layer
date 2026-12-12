@@ -136,69 +136,68 @@ typedef unsigned char u8;
 typedef unsigned long long u64;
 
 // ---- bit-arithmetic decode, identical to tfp8/csrc/tfp8_kernels.cu -------------------------
-__device__ __forceinline__ __half e4m3_sub(int m) {
-    const unsigned short t[8] = {0x0000u, 0x1800u, 0x1C00u, 0x1E00u, 0x2000u, 0x2100u, 0x2200u, 0x2300u};
-    return __ushort_as_half(t[m & 7]);
-}
-
-__device__ __forceinline__ __half dec1(u8 b, int fmt, const __half* lut) {
+__device__ __forceinline__ unsigned dec1_bits(u8 b, int fmt, const __half* lut) {
     if (fmt == 0) {                                   // E4M3FN
-        if ((b & 0x78u) != 0) {
-            unsigned expmnt = (((unsigned)b & 0x7Fu) << 7) + 0x2000u;
-            return __ushort_as_half((unsigned short)(expmnt | (((unsigned)b & 0x80u) << 8)));
-        }
-        __half s = e4m3_sub((int)(b & 7u));
-        return (b & 0x80u) ? __hneg(s) : s;
+        unsigned ab = b & 0x7Fu;
+        unsigned s = ((unsigned)b & 0x80u) << 8;
+        if (ab == 0x7Fu) return 0x7E00u | s;
+        if ((ab & 0x78u) != 0u) return ((ab << 7) + 0x2000u) | s;
+        return __byte_perm(0x1E1C1800u, 0x23222120u, ab << 4) | s;
     }
-    if (fmt == 1) return __ushort_as_half((unsigned short)((unsigned)b << 8));   // E5M2
-    return lut[b];
+    if (fmt == 1) return ((unsigned)b) << 8;          // E5M2
+    return __half_as_ushort(lut[b]);
 }
 
-__device__ __forceinline__ bool e4m3_all_normal(unsigned w) {
-    return (((w & 0x78787878u) + 0x08080808u) & 0x80808080u) == 0x80808080u;
-}
-__device__ __forceinline__ bool e4m3_has_nan(unsigned w) {
-    unsigned t = w ^ 0x7F7F7F7Fu;
-    return (((t - 0x01010101u) & ~t & 0x80808080u) != 0);
+__device__ __forceinline__ unsigned e4m3_fast_mask(unsigned w) {
+    unsigned nrm = (w & 0x78787878u) + 0x78787878u;
+    unsigned nan = (w & 0x7F7F7F7Fu) + 0x01010101u;
+    return nrm & ~nan;
 }
 
-__device__ __forceinline__ void dec4(unsigned w, int fmt, const __half* lut, unsigned out[2]) {
-    if (fmt == 0) {
-        unsigned ev = w & 0x00FF00FFu;
-        unsigned od = (w >> 8) & 0x00FF00FFu;
-        unsigned lo = __vadd2((ev & 0x007F007Fu) << 7, 0x20002000u) | ((ev & 0x00800080u) << 8);
-        unsigned hi = __vadd2((od & 0x007F007Fu) << 7, 0x20002000u) | ((od & 0x00800080u) << 8);
-        out[0] = __byte_perm(lo, hi, 0x5410);
-        out[1] = __byte_perm(lo, hi, 0x7632);
-        return;
-    }
-    if (fmt == 1) {
-        unsigned ev = (w & 0x00FF00FFu) << 8;
-        unsigned od = ((w >> 8) & 0x00FF00FFu) << 8;
-        out[0] = __byte_perm(ev, od, 0x5410);
-        out[1] = __byte_perm(ev, od, 0x7632);
-        return;
-    }
-    const u8* b = reinterpret_cast<const u8*>(&w);
-    out[0] = (unsigned)__half_as_ushort(dec1(b[0], fmt, lut)) |
-             ((unsigned)__half_as_ushort(dec1(b[1], fmt, lut)) << 16);
-    out[1] = (unsigned)__half_as_ushort(dec1(b[2], fmt, lut)) |
-             ((unsigned)__half_as_ushort(dec1(b[3], fmt, lut)) << 16);
+__device__ __forceinline__ void dec4_e4m3_fast(unsigned w, unsigned out[2]) {
+    unsigned u0 = __byte_perm(w, 0u, 0x1404u);
+    unsigned u1 = __byte_perm(w, 0u, 0x3424u);
+    out[0] = (((u0 >> 1) & 0x3F803F80u) + 0x20002000u) | (u0 & 0x80008000u);
+    out[1] = (((u1 >> 1) & 0x3F803F80u) + 0x20002000u) | (u1 & 0x80008000u);
 }
 
 __device__ __forceinline__ void dec4x4(uint4 raw, int fmt, const __half* lut, unsigned out[8]) {
+    if (fmt == 0) {
+        unsigned m = e4m3_fast_mask(raw.x) & e4m3_fast_mask(raw.y)
+                   & e4m3_fast_mask(raw.z) & e4m3_fast_mask(raw.w);
+        if ((m & 0x80808080u) == 0x80808080u) {
+            dec4_e4m3_fast(raw.x, &out[0]);
+            dec4_e4m3_fast(raw.y, &out[2]);
+            dec4_e4m3_fast(raw.z, &out[4]);
+            dec4_e4m3_fast(raw.w, &out[6]);
+            return;
+        }
+        const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((e4m3_fast_mask(w[i]) & 0x80808080u) == 0x80808080u) {
+                dec4_e4m3_fast(w[i], &out[2 * i]);
+            } else {
+                const u8* b = reinterpret_cast<const u8*>(&w[i]);
+                out[2 * i]     = dec1_bits(b[0], 0, lut) | (dec1_bits(b[1], 0, lut) << 16);
+                out[2 * i + 1] = dec1_bits(b[2], 0, lut) | (dec1_bits(b[3], 0, lut) << 16);
+            }
+        }
+        return;
+    }
+    if (fmt == 1) {
+        out[0] = __byte_perm(raw.x, 0u, 0x1404u); out[1] = __byte_perm(raw.x, 0u, 0x3424u);
+        out[2] = __byte_perm(raw.y, 0u, 0x1404u); out[3] = __byte_perm(raw.y, 0u, 0x3424u);
+        out[4] = __byte_perm(raw.z, 0u, 0x1404u); out[5] = __byte_perm(raw.z, 0u, 0x3424u);
+        out[6] = __byte_perm(raw.w, 0u, 0x1404u); out[7] = __byte_perm(raw.w, 0u, 0x3424u);
+        return;
+    }
     const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        if (fmt == 0 && !(e4m3_all_normal(w[i]) && !e4m3_has_nan(w[i]))) {
-            const u8* b = reinterpret_cast<const u8*>(&w[i]);
-#pragma unroll
-            for (int t = 0; t < 2; ++t)
-                out[2 * i + t] = (unsigned)__half_as_ushort(dec1(b[2 * t], fmt, lut)) |
-                                 ((unsigned)__half_as_ushort(dec1(b[2 * t + 1], fmt, lut)) << 16);
-        } else {
-            dec4(w[i], fmt, lut, &out[2 * i]);
-        }
+        const u8* b = reinterpret_cast<const u8*>(&w[i]);
+        out[2 * i]     = __half_as_ushort(lut[b[0]]) | ((unsigned)__half_as_ushort(lut[b[1]]) << 16);
+        out[2 * i + 1] = __half_as_ushort(lut[b[2]]) | ((unsigned)__half_as_ushort(lut[b[3]]) << 16);
     }
 }
 
@@ -220,7 +219,7 @@ __device__ __forceinline__ u8 enc_e4m3(float x) {
     unsigned r = m + (rb & (sticky | (m & 1u)));
     int e = (int)((u >> 23) & 0xFFu) - 127;
     if (r == 8u) { r = 0u; e += 1; }
-    if (e > 8) return (u8)(sign | 0x7Eu);
+    if (e > 8 || (e == 8 && r == 7u)) return (u8)(sign | 0x7Eu);
     return (u8)(sign | (unsigned)((e + 7) << 3) | r);
 }
 
@@ -372,14 +371,17 @@ class Micro:
     def call(self, name, grid, block, args):
         if name not in self._fns:
             self._fns[name] = self.mod[name].func
-        slot = self._slots.get(name)
-        if slot is None or len(slot[0]) != len(args):
-            holders = [ctypes.c_void_p(0) if isinstance(a, torch.Tensor)
-                       else (ctypes.c_double(0.0) if isinstance(a, float) else ctypes.c_int(0))
-                       for a in args]
+        kinds = tuple("t" if isinstance(a, torch.Tensor) else ("f" if isinstance(a, float) else "i")
+                      for a in args)
+        key = (name, kinds)
+        slot = self._slots.get(key)
+        if slot is None:
+            holders = [ctypes.c_void_p(0) if k == "t"
+                       else (ctypes.c_float(0.0) if k == "f" else ctypes.c_int(0))
+                       for k in kinds]
             arr = (ctypes.c_void_p * len(holders))(
                 *[ctypes.cast(ctypes.byref(h), ctypes.c_void_p) for h in holders])
-            slot = self._slots[name] = (holders, arr)
+            slot = self._slots[key] = (holders, arr)
         holders = slot[0]
         for h, a in zip(holders, args):
             h.value = a.data_ptr() if isinstance(a, torch.Tensor) else a

@@ -2,9 +2,9 @@
 import ctypes
 import glob
 import os
+import threading
 
 import torch
-
 
 
 def _cuda_root():
@@ -20,9 +20,6 @@ def _cuda_root():
     return found[-1]
 
 
-_ROOT = _cuda_root()
-CUDA_BIN = os.path.join(_ROOT, "bin")
-CUDA_INC = os.path.join(_ROOT, "include")
 KERNEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fp8_gemm_kernel.cu")
 
 FORMATS = {  # name -> (torch dtype, max finite)
@@ -31,44 +28,101 @@ FORMATS = {  # name -> (torch dtype, max finite)
 }
 BLOCK = 32
 
-_cu = _mod = None
+_init_lock = threading.Lock()
+_cu = _launch = _stream = None
+_mods = {}   # device index -> CUmodule
+_fns = {}    # (device index, name) -> CUfunction
+_luts = {}
 
 
-def _init():
-    global _cu, _mod
-    if _mod is not None:
-        return
-    torch.zeros(1, device="cuda")  # make torch's primary context current on this thread
-    os.add_dll_directory(CUDA_BIN)
-    nvrtc = ctypes.CDLL(glob.glob(os.path.join(CUDA_BIN, "nvrtc64_*_0.dll"))[0])
-    _cu = ctypes.CDLL("nvcuda.dll")
-
-    major, minor = torch.cuda.get_device_capability()
-    src = open(KERNEL, "rb").read()
-    prog = ctypes.c_void_p()
-    assert nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src, b"fp8_gemm_kernel.cu", 0, None, None) == 0
-    opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"--std=c++17", b"-default-device",
-            b"-I" + CUDA_INC.encode()]
-    arr = (ctypes.c_char_p * len(opts))(*opts)
-    rc = nvrtc.nvrtcCompileProgram(prog, len(opts), arr)
-    n = ctypes.c_size_t()
-    nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(n))
-    if n.value > 1:
-        log = ctypes.create_string_buffer(n.value)
-        nvrtc.nvrtcGetProgramLog(prog, log)
-        print(log.value.decode())
-    assert rc == 0, "NVRTC compile failed"
-    nvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(n))
-    cubin = ctypes.create_string_buffer(n.value)
-    nvrtc.nvrtcGetCUBIN(prog, cubin)
-    _mod = ctypes.c_void_p()
-    assert _cu.cuModuleLoadData(ctypes.byref(_mod), cubin) == 0, "cuModuleLoadData failed"
+def _dev_key(device) -> str:
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is None:
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(d)
 
 
-def lut(fmt):
+def _find_nvrtc(cuda_bin: str) -> str:
+    for d in (cuda_bin, os.path.join(os.path.dirname(torch.__file__), "lib")):
+        if os.path.isdir(d):
+            hits = sorted(glob.glob(os.path.join(d, "nvrtc64_*_0.dll")))
+            if hits:
+                return hits[-1]
+    raise RuntimeError(f"nvrtc64_*_0.dll not found under {cuda_bin!r} or torch/lib")
+
+
+def _init(dev: int | None = None):
+    global _cu, _launch, _stream
+    if dev is None:
+        dev = torch.cuda.current_device()
+    if dev in _mods:
+        return _mods[dev]
+    with _init_lock:
+        if dev in _mods:
+            return _mods[dev]
+        with torch.cuda.device(dev):
+            torch.zeros(1, device=f"cuda:{dev}")  # ensure primary context is current on this thread
+            root = _cuda_root()
+            cuda_bin = os.path.join(root, "bin")
+            cuda_inc = os.path.join(root, "include")
+            if hasattr(os, "add_dll_directory") and os.path.isdir(cuda_bin):
+                os.add_dll_directory(cuda_bin)
+            nvrtc = ctypes.CDLL(_find_nvrtc(cuda_bin))
+            if _cu is None:
+                _cu = ctypes.CDLL("nvcuda.dll")
+                _launch = _cu.cuLaunchKernel
+                _launch.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 6 + [
+                    ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+                _launch.restype = ctypes.c_int
+                _stream = torch._C._cuda_getCurrentRawStream
+
+            major, minor = torch.cuda.get_device_capability(dev)
+            with open(KERNEL, "rb") as fh:
+                src = fh.read()
+            prog = ctypes.c_void_p()
+            rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src, b"fp8_gemm_kernel.cu", 0, None, None)
+            if rc != 0:
+                raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
+            try:
+                opts = [f"--gpu-architecture=sm_{major}{minor}".encode(), b"--std=c++17", b"-default-device",
+                        b"-I" + cuda_inc.encode()]
+                arr = (ctypes.c_char_p * len(opts))(*opts)
+                rc = nvrtc.nvrtcCompileProgram(prog, len(opts), arr)
+                n = ctypes.c_size_t()
+                nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(n))
+                log_txt = ""
+                if n.value > 1:
+                    log = ctypes.create_string_buffer(n.value)
+                    nvrtc.nvrtcGetProgramLog(prog, log)
+                    log_txt = log.value.decode(errors="replace")
+                    print(log_txt)
+                if rc != 0:
+                    raise RuntimeError(f"NVRTC compile failed (rc={rc}): {log_txt}")
+                rc = nvrtc.nvrtcGetCUBINSize(prog, ctypes.byref(n))
+                if rc != 0:
+                    raise RuntimeError(f"nvrtcGetCUBINSize failed: {rc}")
+                cubin = ctypes.create_string_buffer(n.value)
+                rc = nvrtc.nvrtcGetCUBIN(prog, cubin)
+                if rc != 0:
+                    raise RuntimeError(f"nvrtcGetCUBIN failed: {rc}")
+            finally:
+                nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+            mod = ctypes.c_void_p()
+            rc = _cu.cuModuleLoadData(ctypes.byref(mod), cubin)
+            if rc != 0:
+                raise RuntimeError(f"cuModuleLoadData failed: {rc}")
+            _mods[dev] = mod
+            return mod
+
+
+def lut(fmt, device="cuda"):
     """uint8 -> fp16 table (bit-identical to fp8.h's LUT, see tests/verify_lut.py)."""
-    dt, _ = FORMATS[fmt]
-    return torch.arange(256, dtype=torch.uint8, device="cuda").view(dt).to(torch.float16)
+    key = (fmt, _dev_key(device))
+    t = _luts.get(key)
+    if t is None:
+        dt, _ = FORMATS[fmt]
+        t = _luts[key] = torch.arange(256, dtype=torch.uint8, device=device).view(dt).to(torch.float16)
+    return t
 
 
 def quantize_k(x, fmt, ue8m0=False):
@@ -77,6 +131,8 @@ def quantize_k(x, fmt, ue8m0=False):
     dt, mx = FORMATS[fmt]
     if not x.is_cuda:
         raise ValueError("quantize_k: x must be a CUDA tensor")
+    if x.dim() != 2:
+        raise ValueError(f"quantize_k: expected 2D tensor (R, K), got shape {tuple(x.shape)}")
     R, K = x.shape
     if K % BLOCK:
         raise ValueError(f"quantize_k: K={K} must be a multiple of {BLOCK}")
@@ -98,6 +154,8 @@ class Fp8Weight:
     def __init__(self, w, fmt="e4m3", ue8m0=False):
         if not w.is_cuda:
             raise ValueError("Fp8Weight: w must be a CUDA tensor")
+        if w.dim() != 2:
+            raise ValueError(f"Fp8Weight: expected 2D tensor (K, N), got shape {tuple(w.shape)}")
         if w.shape[0] % BLOCK:
             raise ValueError(f"Fp8Weight: K={w.shape[0]} must be a multiple of {BLOCK}")
         q, s = quantize_k(w.t().contiguous(), fmt, ue8m0)
@@ -109,38 +167,54 @@ class Fp8Weight:
 def fp8_linear(x, w, bias, act_fmt=None):
     """x (M,K) float -> fused FP8 GEMM -> (M,N) fp32 (+bias). Activations are quantized
     dynamically per row and 32-wide K block, in the same format family as the weights."""
-    _init()
+    if x.dim() != 2:
+        raise ValueError(f"fp8_linear: expected 2D x (M, K), got shape {tuple(x.shape)}")
     act_fmt = act_fmt or w.fmt
     M, K = x.shape
-    if not (x.is_cuda and w.q.is_cuda and w.s.is_cuda and bias.is_cuda):
+    if not (x.is_cuda and w.q.is_cuda and w.s.is_cuda and (bias is None or bias.is_cuda)):
         raise ValueError("fp8_linear: x, weights and bias must all be CUDA tensors")
-    if not (x.device == w.q.device == w.s.device == bias.device):
+    if not (x.device == w.q.device == w.s.device and (bias is None or x.device == bias.device)):
         raise ValueError(f"fp8_linear: tensors on different devices ({x.device}, {w.q.device}, "
-                         f"{w.s.device}, {bias.device})")
+                         f"{w.s.device}, {None if bias is None else bias.device})")
+    if bias is not None and (bias.dim() != 1 or bias.shape[0] != w.N):
+        raise ValueError(f"fp8_linear: bias shape {tuple(bias.shape)} must be ({w.N},)")
     if M % 32 or K % 32 or w.N % 32 or K != w.K:
         raise ValueError(f"fp8_linear: need M, K, N multiples of 32 and K == w.K; "
                          f"got M={M} K={K} N={w.N} w.K={w.K}")
+    if M == 0 or w.N == 0:
+        return torch.empty(M, w.N, dtype=torch.float32, device=x.device)
+    dev = x.get_device()
+    mod = _init(dev)
     aq, sa = quantize_k(x, act_fmt, w.ue8m0)
     aq, sa = aq.contiguous(), sa.contiguous()
-    la, lb = lut(act_fmt), lut(w.fmt)
-    out = torch.empty(M, w.N, dtype=torch.float32, device="cuda")
-    bias = bias.float().contiguous()
+    la, lb = lut(act_fmt, x.device), lut(w.fmt, x.device)
+    out = torch.empty(M, w.N, dtype=torch.float32, device=x.device)
+    bias_c = bias.float().contiguous() if bias is not None else None
     name = b"gemm_block_" + (b"ue8m0" if w.ue8m0 else b"fp32")
-    fn = ctypes.c_void_p()
-    assert _cu.cuModuleGetFunction(ctypes.byref(fn), _mod, name) == 0
-    ptrs = [ctypes.c_void_p(t.data_ptr()) for t in (aq, w.q, la, lb, sa, w.s, bias, out)]
+    fn = _fns.get((dev, name))
+    if fn is None:
+        fn = ctypes.c_void_p()
+        rc = _cu.cuModuleGetFunction(ctypes.byref(fn), mod, name)
+        if rc != 0:
+            raise RuntimeError(f"cuModuleGetFunction({name!r}) failed: {rc}")
+        _fns[(dev, name)] = fn
+    ptrs = [ctypes.c_void_p(0 if t is None else t.data_ptr())
+            for t in (aq, w.q, la, lb, sa, w.s, bias_c, out)]
     ints = [ctypes.c_int(v) for v in (M, w.N, K)]
     args = (ctypes.c_void_p * 11)(*[ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in ptrs + ints])
-    torch.cuda.synchronize()
-    rc = _cu.cuLaunchKernel(fn, w.N // 32, M // 32, 1, 128, 1, 1, 0, None, args, None)
-    assert rc == 0, f"cuLaunchKernel failed: {rc}"
-    torch.cuda.synchronize()
+    if dev != torch.cuda.current_device():
+        with torch.cuda.device(dev):
+            rc = _launch(fn, w.N // 32, M // 32, 1, 128, 1, 1, 0, _stream(dev), args, None)
+    else:
+        rc = _launch(fn, w.N // 32, M // 32, 1, 128, 1, 1, 0, _stream(dev), args, None)
+    if rc != 0:
+        raise RuntimeError(f"cuLaunchKernel failed: {rc}")
     return out
 
 
 def dequant_ref(q, s, fmt, ue8m0, k_axis_last):
     """float64 dequantization used as the reference. q,s as produced above (A layout if k_axis_last)."""
-    v = lut(fmt)[q.long()].double()
+    v = lut(fmt, q.device)[q.long()].double()
     sc = torch.exp2(s.double() - 127) if ue8m0 else s.double()
     if k_axis_last:  # (R,K), scales (R,K/32)
         return v * sc.repeat_interleave(BLOCK, dim=1)

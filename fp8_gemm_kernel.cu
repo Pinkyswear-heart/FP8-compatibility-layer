@@ -20,7 +20,7 @@ using namespace nvcuda;
 enum ScaleMode { SCALE_BLOCK_K = 0, SCALE_ROW_COL = 1 };
 constexpr int BM = 32, BN = 32, BK = 32, PAD = 8, SCALE_BLOCK = 32;
 template <bool UE8M0>
-__device__ __forceinline__ float load_scale(const void* p, int i) {
+__device__ __forceinline__ float load_scale(const void* p, size_t_ i) {
     if constexpr (UE8M0) {
         unsigned e = ((const uint8_t*)p)[i];
         return e == 255 ? __int_as_float(0x7FC00000) : ldexpf(1.0f, (int)e - 127);
@@ -40,7 +40,7 @@ __device__ __forceinline__ void decode8(const uint8_t* src, const __half* lut, _
 // 4 warps / block, each owns a 16x16 output tile of a 32x32 block tile.
 // Requires M%32==0, N%32==0, K%32==0 (demo).
 template <int MODE, bool UE8M0>
-__global__ void fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
+__device__ __forceinline__ void fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
                                 const __half* __restrict__ lutA, const __half* __restrict__ lutB,
                                 const void* __restrict__ sa, const void* __restrict__ sb,
                                 const float* __restrict__ bias, float* __restrict__ C,
@@ -86,8 +86,8 @@ __global__ void fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 int idx = lane + 32 * e, gr = row0 + wr + idx / 16, gc = col0 + wc + idx % 16;
-                float s = load_scale<UE8M0>(sa, gr * (K / SCALE_BLOCK) + kb) *
-                          load_scale<UE8M0>(sb, kb * N + gc);
+                float s = load_scale<UE8M0>(sa, (size_t_)gr * (K / SCALE_BLOCK) + kb) *
+                          load_scale<UE8M0>(sb, (size_t_)kb * N + gc);
                 racc[e] += sTmp[warp][idx] * s;
             }
             __syncwarp();
@@ -114,7 +114,7 @@ __global__ void fp8_gemm_kernel(const uint8_t* __restrict__ A, const uint8_t* __
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
         int idx = lane + 32 * e, gr = row0 + wr + idx / 16, gc = col0 + wc + idx % 16;
-        C[(unsigned long long)gr * N + gc] = racc[e] + bias[gc];
+        C[(unsigned long long)gr * N + gc] = racc[e] + (bias ? bias[gc] : 0.0f);
     }
 }
 

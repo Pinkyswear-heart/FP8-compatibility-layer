@@ -100,13 +100,19 @@ def test_kernel_switch_points_and_tails():
 
 
 def test_kernel_ragged_k_tail():
-    """K only has to be a multiple of 16, not of the kernel's K-block (512 for GEMV, 32 for
-    GEMM). A tail block must not read past the end of a weight row."""
+    """K only has to be a multiple of 32 for CUDA kernels (not of GEMV's 512 K-block).
+    A tail block must not read past the end of a weight row."""
     if not CUDA:
         return
-    for K in (528, 1040, 1152, 1168, 1184):
-        for M in (1, 8, 16, 64):
+    for K in (528, 544, 1040, 1152, 1168, 1184):
+        for M in (1, 2, 8, 16, 64):
             _check_kernel(M, 200, K, None, torch.float16, "fused")
+    # Explicitly verify ragged K % 32 == 0 actually executes the CUDA GEMV/GEMM kernels (not torch).
+    for K in (544, 1152):
+        f = FP8Linear.from_linear(nn.Linear(K, 200, device="cuda"))
+        f(torch.randn(1, K, device="cuda", dtype=torch.bfloat16))
+        f(torch.randn(16, K, device="cuda", dtype=torch.bfloat16))
+        assert f.stats["gemv"] == 1 and f.stats["gemm"] == 1, f.stats
 
 
 def test_kernel_group_scales_formats_dtypes():
@@ -368,6 +374,455 @@ def test_nan_fallback():
     f.weight_scale.fill_(1e30)                  # force fp16 overflow -> inf output
     f(torch.randn(4, 512, device="cuda"))
     assert f.fallback is not None and "non-finite" in f.fallback_reason
+
+
+def test_gpu_decode_all_256_codes():
+    """GPU bit-arithmetic decode must match torch.float8_* on every single byte (0..255),
+    including +-0, subnormals, +-inf and +-NaN (e4m3fn 0x7F/0xFF used to decode as +-480)."""
+    if not CUDA:
+        return
+    for f in (E4M3FN, E5M2):
+        codes = torch.arange(256, dtype=torch.uint8, device="cuda").reshape(16, 16)
+        out = torch.empty(16, 16, dtype=torch.float16, device="cuda")
+        s = torch.ones(16, 1, dtype=torch.float32, device="cuda")
+        _ext.dequant_into(out, codes, lut(f, "cuda"), s, 16, f.name)
+        ref = codes.view(f.torch_dtype).to(torch.float16)
+        assert _same(out, ref), f"GPU 256-code decode mismatch for {f.name}"
+
+
+def test_fused_quantize_weight_matches_reference():
+    """Fused GPU quantize_weight must be bit-identical to the multi-pass PyTorch formula across
+    formats, dtypes, group sizes, power-of-two/non-power-of-two scales, and all-zero groups."""
+    if not CUDA:
+        return
+    from tfp8.quantize import pow2_ceil, quantize_weight
+
+    def ref_quant(w, fmt, G, pow2):
+        f = E4M3FN if fmt == "e4m3fn" else E5M2
+        N, K = w.shape
+        Gg = K if G is None else G
+        wg = w.float().reshape(N, K // Gg, Gg)
+        amax = wg.abs().amax(-1)
+        s = (amax / f.max_finite).clamp_min(torch.finfo(torch.float32).tiny)
+        if pow2:
+            s = pow2_ceil(s)
+        s = torch.where(amax == 0, torch.ones_like(s), s)
+        q = (wg / s[..., None]).clamp(-f.max_finite, f.max_finite).to(f.torch_dtype).view(torch.uint8).reshape(N, K)
+        return q.contiguous(), s.contiguous(), Gg
+
+    torch.manual_seed(17)
+    for fmt in ("e4m3fn", "e5m2"):
+        for dt in (torch.float16, torch.bfloat16, torch.float32):
+            for G in (None, 32, 128):
+                for p2 in (True, False):
+                    w = torch.randn(96, 512, device="cuda", dtype=dt)
+                    w[0, :] = 0.0
+                    q, s, gg = quantize_weight(w, fmt, G, p2)
+                    qr, sr, ggr = ref_quant(w, fmt, G, p2)
+                    assert gg == ggr and torch.equal(s, sr) and torch.equal(q, qr), (fmt, dt, G, p2)
+
+
+def test_gemm_128_tile_and_fp16_passthrough():
+    """Exercise the 128x128x32 PTX MMA tile (M > 128, grid >= 48) with ragged M/N tails,
+    per-channel & grouped scales, all output dtypes, and native FP16 zero-copy activation
+    passthrough on both fused and multi-slice chunked paths."""
+    if not CUDA:
+        return
+    torch.manual_seed(23)
+    M, N, K = 400, 1550, 512  # ((400+127)//128)*((1550+127)//128) = 4*13 = 52 >= 48 -> 128x128 tile
+    for G in (None, 128):
+        for od in (torch.float16, torch.bfloat16, torch.float32):
+            lin = nn.Linear(K, N, bias=(G is None), device="cuda", dtype=torch.float16)
+            f = FP8Linear.from_linear(lin, fmt="e4m3fn", group_size=G, large_m_backend="fused")
+            f.out_dtype = od
+            x = torch.randn(M, K, device="cuda", dtype=torch.float16)
+            y = f(x).double()
+            ref = x.double() @ f.dequantized_weight().double().t()
+            if f.bias_f32 is not None:
+                ref = ref + f.bias_f32.double()
+            eps = 2.0 ** -11 if od == torch.float16 else (2.0 ** -8 if od == torch.bfloat16 else 1e-4)
+            tol = eps * ref.abs() + 1e-4 * ref.abs().max() + 1e-6
+            assert ((y - ref).abs() <= tol).all(), f"128x128 mismatch G={G} od={od}"
+            assert f.stats["gemm"] == 1
+    # Multi-slice chunked direct_f16 (FP16 in, FP16 out, no bias)
+    lin = nn.Linear(512, 330, bias=False, device="cuda", dtype=torch.float16)
+    f = FP8Linear.from_linear(lin, large_m_backend="chunked")
+    f.out_dtype = torch.float16
+    f.workspace_mb = 0
+    x = torch.randn(280, 512, device="cuda", dtype=torch.float16)
+    y = f(x).double()
+    ref = x.double() @ f.dequantized_weight().double().t()
+    tol = 2.0 ** -11 * ref.abs() + 1e-4 * ref.abs().max() + 1e-6
+    assert ((y - ref).abs() <= tol).all() and f.stats["chunked"] == 1
+
+
+def test_prep_m0_and_shape_validation():
+    """M=0 activation prep must not touch OOB memory, and mismatched last dim must raise."""
+    if CUDA:
+        x0 = torch.empty(0, 256, device="cuda", dtype=torch.bfloat16)
+        x16, xs = _ext.prepare_activations(x0)
+        assert x16.shape == (0, 256) and xs.shape == (0,)
+        # Verify vectorized fp32/bf16 prep matches activation_to_fp16 bit-for-bit
+        for dt in (torch.bfloat16, torch.float32):
+            x = torch.randn(7, 512, device="cuda", dtype=dt)
+            a16, axs = _ext.prepare_activations(x)
+            r16, rxs = activation_to_fp16(x)
+            assert torch.equal(axs, rxs) and torch.equal(a16, r16), dt
+    f = FP8Linear(64, 32)
+    for bad in (torch.randn(4, 32), torch.tensor(1.0)):
+        try:
+            f(bad)
+            raise AssertionError("expected ValueError on bad input shape")
+        except ValueError:
+            pass
+
+
+def test_benchlab_id_and_store():
+    """Deduplicated imported record IDs (-1, -2) must pass benchlab's route validation, and
+    store/runner must reject path traversal and clean up temp files on failure."""
+    import tempfile
+    from benchlab import runner, server, store
+    assert server._ID_RE.match("nvidia-geforce-rtx-2080-ti/20261108T182000")
+    assert server._ID_RE.match("nvidia-geforce-rtx-2080-ti/20261108T182000-1")
+    assert server._ID_RE.match("nvidia-geforce-rtx-2080-ti/20261108T182000-12")
+    assert not server._ID_RE.match("../escape/20261108T182000")
+    cmp = store.compare([
+        {"id": "a/20261108T000000", "metrics": {"decode_gelem_s": 100.0}},
+        {"id": "b/20261108T000000", "metrics": {"decode_gelem_s": 150.0}},
+    ])
+    assert cmp["baseline"] == "a/20261108T000000"
+    assert abs(cmp["rows"][0]["cells"][1]["ratio"] - 1.5) < 1e-9
+    with tempfile.TemporaryDirectory() as td:
+        for bad_id in ("../escape/20261108T000000", "a/../../evil", "C:/Windows/win", "onlyone"):
+            for fn in (lambda b=bad_id: store.save({"id": b, "metrics": {}}, td),
+                       lambda b=bad_id: store.delete(b, td)):
+                try:
+                    fn()
+                    raise AssertionError(f"expected ValueError for bad id {bad_id!r}")
+                except ValueError:
+                    pass
+        # Verify runner cleans up benchlab_*.json temp file even when subprocess exits non-zero.
+        before = set(f for f in os.listdir(tempfile.gettempdir()) if f.startswith("benchlab_"))
+        fake_repo = os.path.join(td, "repo")
+        os.makedirs(os.path.join(fake_repo, "tests"), exist_ok=True)
+        with open(os.path.join(fake_repo, "tests", "bench_transcode.py"), "w", encoding="utf-8") as fh:
+            fh.write("import sys; sys.exit(2)\n")
+        job = runner.Job(root=td, repo=fake_repo)
+        job._run()
+        assert job.status == "failed"
+        after = set(f for f in os.listdir(tempfile.gettempdir()) if f.startswith("benchlab_"))
+        assert after <= before, f"leaked temp files: {after - before}"
+
+
+def test_fp8linear_dtype_casts_preserve_fp32_scales():
+    """model.half() / .bfloat16() / .double() / .to(dtype=...) must never cast weight_scale or
+    bias_f32 away from float32 (or round tiny scales to 0 through fp16)."""
+    f = FP8Linear(64, 32, bias=True, device="cpu")
+    tiny_scale = 2.0 ** -40  # exact in fp32, underflows to 0.0 if cast through fp16
+    f.weight_scale.fill_(tiny_scale)
+    f.bias_f32.fill_(0.25)
+    f.half()
+    assert f.qweight.dtype == torch.uint8
+    assert f.weight_scale.dtype == torch.float32 and f.weight_scale[0, 0].item() == tiny_scale
+    assert f.bias_f32.dtype == torch.float32 and f.bias_f32[0].item() == 0.25
+    f.bfloat16()
+    assert f.weight_scale.dtype == torch.float32 and f.bias_f32.dtype == torch.float32
+    f.double()
+    assert f.weight_scale.dtype == torch.float32 and f.bias_f32.dtype == torch.float32
+    if not CUDA:
+        return
+    lin = nn.Linear(256, 64, device="cuda", dtype=torch.bfloat16)
+    g = FP8Linear.from_linear(lin, group_size=128)
+    g.out_dtype = torch.float16
+    s_orig = g.weight_scale.clone()
+    g.half()
+    assert g.weight_scale.dtype == torch.float32 and torch.equal(g.weight_scale, s_orig)
+    x = torch.randn(4, 256, device="cuda", dtype=torch.float16)
+    y = g(x).double()
+    ref = x.double() @ g.dequantized_weight().double().t() + g.bias_f32.double()
+    assert ((y - ref).abs() <= 2.0 ** -10 * ref.abs() + 1e-3).all()
+    # Combined device+dtype move from CPU -> CUDA must move buffers without casting scales
+    g_cpu = g.cpu()
+    g_gpu = g_cpu.to(device="cuda", dtype=torch.float16)
+    assert g_gpu.qweight.is_cuda and g_gpu.weight_scale.dtype == torch.float32
+    assert torch.equal(g_gpu(x), y.half())
+    # Fallback _CastLinear must also stay fp32 across model.half()
+    g_gpu._back_off("test")
+    g_gpu.half()
+    assert g_gpu.fallback.lin.weight.dtype == torch.float32
+    assert torch.isfinite(g_gpu(x)).all()
+
+
+def test_device_mismatch_misaligned_and_storage_swap():
+    """CPU FP8Linear + CUDA input must raise RuntimeError (never pass host pointers to GPU);
+    misaligned contiguous slices, non-contiguous prep, and in-place storage swaps must stay safe."""
+    if not CUDA:
+        return
+    f_cpu = FP8Linear(512, 128, device="cpu")
+    try:
+        f_cpu(torch.randn(16, 512, device="cuda"))
+        raise AssertionError("CPU layer with CUDA input must raise RuntimeError")
+    except RuntimeError:
+        pass
+
+    torch.manual_seed(31)
+    f = FP8Linear.from_linear(nn.Linear(512, 128, device="cuda"))
+    f.nan_check = False
+    f.out_dtype = torch.float16
+    # Contiguous yet 2-byte misaligned slice (non-zero storage_offset)
+    buf = torch.randn(16 * 512 + 3, device="cuda", dtype=torch.float16)
+    x_mis1 = buf[1:1 + 512].view(1, 512)
+    x_mis16 = buf[1:1 + 16 * 512].view(16, 512)
+    assert x_mis1.is_contiguous() and (x_mis1.data_ptr() % 16) != 0
+    assert torch.equal(f(x_mis1), f(x_mis1.clone()))
+    assert torch.equal(f(x_mis16), f(x_mis16.clone()))
+
+    # Non-contiguous input to _ext.prepare_activations
+    x_nc = torch.randn(512, 12, device="cuda", dtype=torch.bfloat16).t()
+    assert not x_nc.is_contiguous()
+    a16, axs = _ext.prepare_activations(x_nc)
+    r16, rxs = activation_to_fp16(x_nc)
+    assert torch.equal(axs, rxs) and torch.equal(a16, r16)
+
+    # In-place storage swap (.set_()) must invalidate GemvLaunch cached data_ptr
+    x1 = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
+    y_old = f(x1).clone()
+    other = FP8Linear.from_linear(nn.Linear(512, 128, device="cuda"))
+    f.qweight.set_(other.qweight)
+    f.weight_scale.set_(other.weight_scale)
+    f.bias_f32.set_(other.bias_f32)
+    y_new = f(x1)
+    y_exp = other(x1)
+    assert not torch.equal(y_old, y_new)
+    assert torch.equal(y_new, y_exp)
+
+
+def test_checkpoint_config_and_ext_validation():
+    """Reject bad dtypes/shapes in from_fp8_checkpoint, invalid FP8Config/FP8Linear args, and
+    invalid K/G in direct _ext calls instead of silently truncating or corrupting memory."""
+    for bad_q in (torch.randn(32, 64), torch.randint(-10, 10, (32, 64), dtype=torch.int8),
+                  torch.zeros(64, dtype=torch.uint8)):
+        try:
+            FP8Linear.from_fp8_checkpoint(bad_q, torch.ones(32))
+            raise AssertionError(f"expected ValueError for {bad_q.dtype} {bad_q.shape}")
+        except ValueError:
+            pass
+    # Non-divisible scale groups and bad bias shape
+    for ws, b in ((torch.ones(32, 3), None), (torch.ones(32, 1), torch.zeros(16))):
+        try:
+            FP8Linear.from_fp8_checkpoint(torch.zeros(32, 64, dtype=torch.uint8), ws, bias=b)
+            raise AssertionError("expected ValueError for incompatible scale/bias")
+        except ValueError:
+            pass
+    for kw in (dict(group_size=0), dict(group_size=-32), dict(group_size=48)):
+        try:
+            FP8Linear(64, 32, **kw)
+            raise AssertionError(f"expected ValueError for {kw}")
+        except ValueError:
+            pass
+    for kw in (dict(fmt="e4m3"), dict(fallback="fp8"), dict(weight_group=0),
+               dict(large_m=-1), dict(workspace_mb=-1), dict(min_features=0)):
+        try:
+            tfp8.FP8Config(**kw)
+            raise AssertionError(f"expected ValueError for FP8Config({kw})")
+        except ValueError:
+            pass
+    if CUDA:
+        q = torch.zeros(32, 64, dtype=torch.uint8, device="cuda")
+        s = torch.ones(32, 4, dtype=torch.float32, device="cuda")
+        x = torch.randn(16, 64, dtype=torch.float16, device="cuda")
+        try:
+            _ext.w8a16(x, q, lut("e4m3fn", "cuda"), s, None, torch.float16, 16)
+            raise AssertionError("G=16 must be rejected by w8a16")
+        except ValueError:
+            pass
+
+
+def test_planner_ancestor_never_and_validation():
+    """Precision-sensitive ancestor names (time_embed.linear_1, norm1.linear, final_layer.linear,
+    lora_A.proj, router.fc1) must never be quantized; bad domains must raise ValueError."""
+    class MiniDiT(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.time_embed = nn.Sequential(nn.Linear(256, 512), nn.SiLU(), nn.Linear(512, 256))
+            self.norm1 = nn.Module()
+            self.norm1.linear = nn.Linear(256, 512)
+            self.final_layer = nn.Module()
+            self.final_layer.linear = nn.Linear(256, 512)
+            self.lora_A = nn.Module()
+            self.lora_A.proj = nn.Linear(256, 512)
+            self.router = nn.Module()
+            self.router.fc1 = nn.Linear(256, 512)
+            self.attn = nn.Module()
+            self.attn.qkv = nn.Linear(256, 768)
+            self.attn.odd_proj = nn.Linear(288, 288)  # 288 % 32 == 0, 288 % 128 != 0
+
+    m = MiniDiT()
+    cfg = tfp8.FP8Config(profile="image_safe", weight_group=128)
+    owners = {d.name: d.owner for d in tfp8.plan(m, "image", cfg)}
+    for keep in ("time_embed.0", "time_embed.2", "norm1.linear", "final_layer.linear",
+                 "lora_A.proj", "router.fc1", "attn.odd_proj"):
+        assert owners[keep] != "tfp8", f"{keep} must not be quantized, got {owners[keep]}"
+    assert owners["attn.qkv"] == "tfp8"
+    # prepare_model must succeed cleanly without crashing on attn.odd_proj
+    tfp8.prepare_model(m, "image", cfg)
+    assert isinstance(m.attn.qkv, FP8Linear) and isinstance(m.attn.odd_proj, nn.Linear)
+    try:
+        tfp8.plan(m, "vision", cfg)
+        raise AssertionError("invalid domain must raise ValueError")
+    except ValueError:
+        pass
+
+
+def test_quantize_nan_and_negative_checkpoint_scales():
+    """CUDA quantize_weight must propagate NaN to scale/codes just like CPU reference, and
+    grouped GEMM must handle negative checkpoint scales accurately."""
+    if not CUDA:
+        return
+    from tfp8.quantize import quantize_weight
+    for G in (128, None):
+        w = torch.randn(4, 256, dtype=torch.float32)
+        w[1, 37] = float("nan")
+        qc, sc, _ = quantize_weight(w, "e4m3fn", G, True)
+        qg, sg, _ = quantize_weight(w.cuda(), "e4m3fn", G, True)
+        assert torch.isnan(sc[1, 0]) and torch.isnan(sg[1, 0]), f"G={G}: NaN scale lost"
+        assert torch.equal(sc[0], sg[0].cpu()) and torch.equal(qc[0], qg[0].cpu())
+        assert bool(E4M3FN.is_nan(qg[1, :128].cpu().int()).all()), f"G={G}: group codes must be NaN"
+    # Grouped GEMM with mixed-sign checkpoint scales
+    torch.manual_seed(41)
+    N, K, G = 64, 256, 128
+    codes = torch.randint(0, 120, (N, K), dtype=torch.uint8, device="cuda")
+    ws = torch.tensor([[-0.25, 0.5], [0.5, -0.125]], device="cuda").repeat(N // 2, 1)
+    f = FP8Linear.from_fp8_checkpoint(codes, ws, fmt="e4m3fn")
+    f.out_dtype = torch.float32
+    x = torch.randn(32, K, device="cuda", dtype=torch.float16)
+    ref = x.double() @ f.dequantized_weight().double().t()
+    y = f(x).double()
+    assert ((y - ref).abs() / ref.abs().max()).max() < 1e-4
+
+
+def test_coalesced_tc_online_tbf16_extremes():
+    """Coalesced compact-FP8 TC kernels (M = 3..32) must handle mixed extreme outlier (1e5),
+    tiny (1e-18), zero, and normal rows in the same batch via inline Online-TBF16 without
+    overflow or underflow, across ragged K, N tails, grouped scales, and GemvLaunch parity."""
+    if not CUDA:
+        return
+    torch.manual_seed(51)
+    N, K = 300, 1056  # N >= 256 exercises tc16 in GemvLaunch + N tail; K % 32 == 0, K % 128 != 0
+    for fmt in ("e4m3fn", "e5m2"):
+        for G in (None, 32):
+            lin = nn.Linear(K, N, bias=True, device="cuda")
+            with torch.no_grad():
+                lin.weight.mul_(1e-4)  # keep y finite even when row 0 has 1e5 outliers
+            f = FP8Linear.from_linear(lin, fmt=fmt, group_size=G, large_m_backend="fused")
+            f.out_dtype = torch.float32
+            f.nan_check = False
+            W = f.dequantized_weight().double()
+            b = f.bias_f32.double()
+            for xd in (torch.bfloat16, torch.float32):
+                for M in (4, 8, 12, 20, 32):
+                    x = torch.randn(M, K, device="cuda", dtype=xd)
+                    x[0] = x[0] * 1e5
+                    x[1] = x[1] * 1e-18
+                    x[2].zero_()
+                    y = f(x).double()
+                    assert torch.isfinite(y).all(), (fmt, G, xd, M)
+                    ref = x.double() @ W.t() + b
+                    # Check each row relative to its own scale (row 1 is ~1e-22, row 0 is ~1e2)
+                    row_scale = ref.abs().amax(dim=1, keepdim=True).clamp_min(1e-30)
+                    err = ((y - ref).abs() / row_scale).max().item()
+                    assert err < 2e-3, f"Online-TBF16 mismatch {fmt} G={G} {xd} M={M}: err={err}"
+            # GemvLaunch (M=4, 8 with N>=256 -> tc16) must match w8a16 bit-for-bit
+            for xd in (torch.float16, torch.bfloat16, torch.float32):
+                for M in (4, 8):
+                    x = torch.randn(M, K, device="cuda", dtype=xd)
+                    y_fast = f(x)
+                    y_gen = _ext.w8a16(x, f.qweight, f._lut_for(), f.weight_scale, f.bias_f32,
+                                       f.out_dtype, f.group_size, f.fmt)
+                    assert torch.equal(y_fast, y_gen), (fmt, G, xd, M)
+
+
+def test_split_k_and_tc32_wide_k_paths():
+    """Verify Split-K paths (tc16_sk, tc32_sk, gemm64_sk), multi-gy tc32 (M=33..64 FP16),
+    ragged K with Split-K, and zero-fill safety when split_k exceeds the K tile count."""
+    if not CUDA:
+        return
+    torch.manual_seed(61)
+    # 1. Production Split-K and multi-gy tc32 dispatch paths (K >= 8192, narrow N)
+    for K, G in ((8192, None), (8192, 128), (8224, 32)):
+        N = 300  # gx_tc16 = 10 < 64, gx_tc32 = 5 <= 64, gx_gemm64 = 5 <= 64
+        for fmt in ("e4m3fn", "e5m2"):
+            lin = nn.Linear(K, N, bias=(G != 32), device="cuda")
+            f = FP8Linear.from_linear(lin, fmt=fmt, group_size=G, large_m_backend="fused")
+            W = f.dequantized_weight().double()
+            b = f.bias_f32.double() if f.bias_f32 is not None else 0.0
+            for M, xd, od in (
+                (12, torch.bfloat16, torch.float16),   # tc16_bf16_sk
+                (24, torch.float16, torch.bfloat16),   # tc32_f16_sk
+                (32, torch.float32, torch.float32),    # tc32_f32_sk
+                (48, torch.float16, torch.float16),    # tc32_f16 gy=2 (single launch)
+                (64, torch.bfloat16, torch.float16),   # gemm64_sk
+            ):
+                f.out_dtype = od
+                x = torch.randn(M, K, device="cuda", dtype=xd)
+                y = f(x).double()
+                ref = x.double() @ W.t() + b
+                eps = 2.0 ** -10 if od == torch.float16 else (2.0 ** -7 if od == torch.bfloat16 else 2e-3)
+                tol = eps * ref.abs() + 2e-4 * ref.abs().max() + 1e-5
+                bad = ((y - ref).abs() > tol).sum().item()
+                assert bad == 0, f"Split-K mismatch K={K} G={G} {fmt} M={M} {xd}->{od}: {bad}"
+    # 2. Empty-split safety: split_k > k_chunks_total must zero-fill unused partials (no garbage)
+    M, N, K = 16, 128, 256
+    lin = nn.Linear(K, N, bias=False, device="cuda")
+    f = FP8Linear.from_linear(lin, fmt="e4m3fn", group_size=None)
+    x = torch.randn(M, K, device="cuda", dtype=torch.float16)
+    ref = (x.double() @ f.dequantized_weight().double().t()).float()
+    # Deliberately fill partials with NaN/garbage to prove empty splits overwrite with 0.0
+    parts = torch.full((4, M, N), float("nan"), dtype=torch.float32, device="cuda")
+    y = torch.empty(M, N, dtype=torch.float32, device="cuda")
+    l16 = f._lut_for()
+    # tc16 BK=256 -> only 1 K-chunk, splits 1..3 are empty
+    _ext._launch("tfp8_tc16_f16_sk", ((N + 31) >> 5, 1, 4), (128, 1, 1),
+                 [x, f.qweight, l16, f.weight_scale, parts, f.weight_scale, y, M, N, K, K, 0,
+                  0 | (2 << 2) | (4 << 4)], kinds=_ext.K_W8A16, dev=0)
+    _ext._launch("tfp8_sk_reduce", ((N + 255) >> 8, M, 1), (256, 1, 1),
+                 [parts, f.weight_scale, None, None, y, M, N, 1, 4, 0, 2], kinds=_ext.K_SK_RED, dev=0)
+    assert torch.isfinite(y).all() and (y - ref).abs().max() < 1e-2, "tc16_sk empty split leaked garbage"
+    # gemm64_sk BK=32, K=64 -> 2 K-tiles, splits 2..3 are empty when split_k=4
+    K2 = 64
+    f2 = FP8Linear.from_linear(nn.Linear(K2, N, bias=False, device="cuda"), fmt="e4m3fn")
+    x2 = torch.randn(M, K2, device="cuda", dtype=torch.float16)
+    ref2 = (x2.double() @ f2.dequantized_weight().double().t()).float()
+    parts2 = torch.full((4, M, N), float("nan"), dtype=torch.float32, device="cuda")
+    y2 = torch.empty(M, N, dtype=torch.float32, device="cuda")
+    _ext._launch("tfp8_gemm64_sk", ((N + 63) >> 6, (M + 63) >> 6, 4), (128, 1, 1),
+                 [x2, f2.qweight, l16, f2.weight_scale, None, f2.weight_scale, parts2, M, N, K2, K2, 0,
+                  0 | (4 << 2)], kinds=_ext.K_W8A16, dev=0)
+    _ext._launch("tfp8_sk_reduce", ((N + 255) >> 8, M, 1), (256, 1, 1),
+                 [parts2, f2.weight_scale, None, None, y2, M, N, 1, 4, 0, 2], kinds=_ext.K_SK_RED, dev=0)
+    assert torch.isfinite(y2).all() and (y2 - ref2).abs().max() < 1e-2, "gemm64_sk empty split leaked garbage"
+
+
+def test_gemm128_swizzle_and_medium_m():
+    """Verify GM=4 L2-resident CTA swizzle in gemm128 (per-channel and grouped), including
+    the M=96..128 wide-N (grid128 >= 68) dispatch path."""
+    if not CUDA:
+        return
+    torch.manual_seed(71)
+    for M, N, K, G in ((96, 8832, 512, None), (128, 8832, 512, 128), (300, 1024, 512, 128)):
+        lin = nn.Linear(K, N, bias=True, device="cuda")
+        f = FP8Linear.from_linear(lin, fmt="e4m3fn", group_size=G, large_m_backend="fused")
+        W = f.dequantized_weight().double()
+        b = f.bias_f32.double()
+        for xd, od in ((torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)):
+            f.out_dtype = od
+            x = torch.randn(M, K, device="cuda", dtype=xd)
+            y = f(x).double()
+            x16, xs = activation_to_fp16(x)
+            ref = (x16.double() * xs.double()[:, None]) @ W.t() + b
+            eps = 2.0 ** -11 if od == torch.float16 else 2.0 ** -8
+            tol = eps * ref.abs() + 1e-4 * ref.abs().max() + 1e-6
+            assert ((y - ref).abs() <= tol).all(), f"gemm128 mismatch M={M} N={N} G={G} {xd}->{od}"
 
 
 if __name__ == "__main__":

@@ -152,39 +152,11 @@ def decode(model, ids, n, past):
     return (time.perf_counter() - t0) / n * 1e3, out
 
 
-def run(size="tiny", prompt_len=None, n_decode=16):
+def run(size="tiny", prompt_len=None, n_decode=16, show_plan=False):
     c = SIZES[size]
     prompt_len = prompt_len or min(c["seq"], 256)
     print(f"== model: {size}  dim={c['dim']} layers={c['n_layers']} ffn={c['ffn']} vocab={c['vocab']}\n")
 
-    base, _ = build(size, torch.bfloat16)
-    ids = torch.randint(0, c["vocab"], (1, prompt_len), device="cuda")
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-
-    with torch.no_grad():
-        logits_ref, _ = base(ids)
-    bf16_bytes = sum(v for v in weight_bytes(base).values())
-
-    res = {"size": size, "prompt_len": prompt_len, "n_decode": n_decode, "baseline": "bf16"}
-    print(f"bf16  weight+state {bf16_bytes / 2**20:8.1f} MB   "
-          f"peak {torch.cuda.max_memory_allocated() / 2**20:8.1f} MB")
-    model = tfp8.prepare_model(base, "llm", tfp8.FP8Config(profile="llm_safe", fmt="e4m3fn",
-                                                           weight_group=None, nan_check=True))
-    fp8_bytes = sum(v for v in weight_bytes(model).values())
-    torch.cuda.synchronize()
-    with torch.no_grad():
-        logits_fp8, _ = model(ids)
-    cos = F.cosine_similarity(logits_ref.reshape(-1, c["vocab"]).float(),
-                              logits_fp8.reshape(-1, c["vocab"]).float(), dim=-1).mean().item()
-    top1 = (logits_ref.argmax(-1) == logits_fp8.argmax(-1)).float().mean().item()
-    rel = ((logits_fp8 - logits_ref).norm() / logits_ref.norm()).item()
-    print(f"tfp8  weight+state {fp8_bytes / 2**20:8.1f} MB   "
-          f"({100 * (1 - fp8_bytes / bf16_bytes):.1f}% smaller)")
-    print(f"logits vs bf16: cosine {cos:.6f}   relative L2 {rel:.4f}   top-1 agreement {top1 * 100:.2f}%")
-    res.update(cos=cos, rel=rel, top1=top1, bf16_mb=bf16_bytes / 2**20, tfp8_mb=fp8_bytes / 2**20)
-
-    # latency: prefill and decode, bf16 vs tfp8, same weights
     def _median(fn, n):
         import statistics
         ts = []
@@ -208,7 +180,6 @@ def run(size="tiny", prompt_len=None, n_decode=16):
             # median of repeats: a single timing on this card varies by 2x run to run
             prefill_ms = _median(lambda: m(ids), 7)
             one = _median(lambda: m(ids[:, :1], pas), 15)
-        n = len(m.layers)
         kinds = {}
         for mod in m.modules():
             if isinstance(mod, FP8Linear):
@@ -218,11 +189,41 @@ def run(size="tiny", prompt_len=None, n_decode=16):
               f"decode/token {one:6.3f} ms   paths={kinds}")
         return prefill_ms, one
 
+    base, _ = build(size, torch.bfloat16)
+    ids = torch.randint(0, c["vocab"], (1, prompt_len), device="cuda")
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    with torch.no_grad():
+        logits_ref, _ = base(ids)
+    bf16_bytes = sum(v for v in weight_bytes(base).values())
+    # Benchmark BF16 BEFORE prepare_model, because prepare_model converts layers in-place.
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     p_b, d_b = bench(base, "bf16")
     peak_b = torch.cuda.max_memory_allocated() / 2**20
-    del base
+
+    res = {"size": size, "prompt_len": prompt_len, "n_decode": n_decode, "baseline": "bf16"}
+    print(f"bf16  weight+state {bf16_bytes / 2**20:8.1f} MB   "
+          f"peak {peak_b:8.1f} MB")
+    model = tfp8.prepare_model(base, "llm", tfp8.FP8Config(profile="llm_safe", fmt="e4m3fn",
+                                                           weight_group=None, nan_check=True))
+    if show_plan:
+        tfp8.report(model)
+    fp8_bytes = sum(v for v in weight_bytes(model).values())
+    torch.cuda.synchronize()
+    with torch.no_grad():
+        logits_fp8, _ = model(ids)
+    cos = F.cosine_similarity(logits_ref.reshape(-1, c["vocab"]).float(),
+                              logits_fp8.reshape(-1, c["vocab"]).float(), dim=-1).mean().item()
+    top1 = (logits_ref.argmax(-1) == logits_fp8.argmax(-1)).float().mean().item()
+    rel = ((logits_fp8 - logits_ref).norm() / logits_ref.norm()).item()
+    print(f"tfp8  weight+state {fp8_bytes / 2**20:8.1f} MB   "
+          f"({100 * (1 - fp8_bytes / bf16_bytes):.1f}% smaller)")
+    print(f"logits vs bf16: cosine {cos:.6f}   relative L2 {rel:.4f}   top-1 agreement {top1 * 100:.2f}%")
+    res.update(cos=cos, rel=rel, top1=top1, bf16_mb=bf16_bytes / 2**20, tfp8_mb=fp8_bytes / 2**20)
+
+    del logits_ref, logits_fp8
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     p_f, d_f = bench(model, "tfp8")
@@ -249,4 +250,4 @@ if __name__ == "__main__":
               f"FP8 {n / 2**30:.1f} GiB on disk/in VRAM; building a random 7b on this GPU is not "
               f"the point of the demo, so run --size 1b for measurements.")
         raise SystemExit(0)
-    out = run(a.size, a.prompt_len, a.decode)
+    out = run(a.size, a.prompt_len, a.decode, show_plan=a.plan)

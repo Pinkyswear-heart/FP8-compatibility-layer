@@ -30,8 +30,9 @@ def main():
     print(f"  encode RNE matches torch float8 cast: {bool(torch.equal(encode(x, E4M3FN), x.to(torch.float8_e4m3fn).view(torch.uint8)))}")
 
     print("\nkernels (fused decode -> FP16 MMA -> FP32 accumulate)")
-    print("  ABI: qweight uint8[N,K], weight_scale f32[N,K/G], M-split GEMV(M<=8)/GEMM/large-M chunked")
-    print("  fused GEMV, fused 64x64 WMMA GEMM, chunked dequant+cuBLAS with fixed workspace")
+    print("  ABI: qweight uint8[N,K], weight_scale f32[N,K/G], M-split GEMV/TC/GEMM/large-M chunked")
+    print("  fused GEMV (ld.global.cs), coalesced compact-FP8 TC (M<=32, Online-TBF16, Split-K),")
+    print("  64x64 (+Split-K) / 128x128 (GM=4 L2 swizzle) PTX MMA GEMM, fixed-workspace chunked cuBLAS")
     print("\nrun the full numeric gate set:  python -I tests/test_tfp8.py")
     print("benchmark a layer:              python -I tests/benchmark.py")
     print("LLM demo:                       python -m tfp8.examples.demo_llm")

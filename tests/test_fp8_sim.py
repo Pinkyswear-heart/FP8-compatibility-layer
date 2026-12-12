@@ -84,4 +84,28 @@ eb = ((yb - t)[:, :32].abs() / t[:, :32].abs()).median()
 et = ((yt - t)[:, :32].abs() / t[:, :32].abs()).median()
 check(f"block scale keeps small block accurate (median rel err block {eb:.3f} vs tensor {et:.3f})", eb < 0.05 < et)
 
+# 5. FP8Linear(bias=False) backward must work cleanly without autograd mismatch.
+lin_nb = torch.nn.Linear(64, 96, bias=False).to(dev)
+x_nb = torch.randn(128, 64, device=dev, requires_grad=True)
+g_nb = torch.randn(128, 96, device=dev)
+lin_nb(x_nb).backward(g_nb)
+ref_nb = (x_nb.grad.clone(), lin_nb.weight.grad.clone())
+x_nb.grad = None
+m_nb = F.FP8Linear(64, 96, bias=False).to(dev)
+m_nb.load_state_dict(lin_nb.state_dict())
+m_nb.recipe = r
+m_nb(x_nb).backward(g_nb)
+check("FP8Linear(bias=False) backward == nn.Linear",
+      torch.allclose(x_nb.grad, ref_nb[0], atol=1e-5) and torch.allclose(m_nb.weight.grad, ref_nb[1], atol=1e-5))
+
+# 6. Subnormal tiny values alongside zeros must never underflow scale to 0 -> 0/0 NaN.
+tiny = torch.zeros(32, 32, device=dev)
+tiny[:, 0] = 1e-42
+no_nan = True
+for ue in (False, True):
+    for gr in ("tensor", "block"):
+        yq, _ = F.fake_quant(tiny, "e5m2", gr, -1, ue8m0=ue)
+        no_nan &= bool(torch.isfinite(yq).all())
+check("fake_quant tiny subnormals + zeros produce no NaN", no_nan)
+
 sys.exit(0 if ok else 1)

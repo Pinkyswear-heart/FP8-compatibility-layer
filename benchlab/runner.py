@@ -71,31 +71,39 @@ class Job:
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
         try:
-            self._proc = subprocess.Popen(
-                cmd, cwd=self.repo, env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                bufsize=1,
-            )
-            for line in self._proc.stdout:
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=self.repo, env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                    bufsize=1,
+                )
                 with self._lock:
-                    self.log += line
-                    if len(self.log) > 400_000:
-                        self.log = self.log[-300_000:]
-            rc = self._proc.wait()
-        except Exception as e:  # noqa: BLE001
-            self._finish("failed", error=repr(e))
-            return
+                    self._proc = proc
+                if proc.stdout is not None:
+                    with proc.stdout:
+                        for line in proc.stdout:
+                            with self._lock:
+                                self.log += line
+                                if len(self.log) > 400_000:
+                                    self.log = self.log[-300_000:]
+                rc = proc.wait()
+            except Exception as e:  # noqa: BLE001
+                self._finish("failed", error=repr(e))
+                return
+            finally:
+                with self._lock:
+                    self._proc = None
 
-        if rc != 0:
-            self._finish("failed", error=f"benchmark exited {rc}; see the log")
-            return
+            if rc != 0:
+                self._finish("failed", error=f"benchmark exited {rc}; see the log")
+                return
 
-        try:
-            with open(out_path, encoding="utf-8") as f:
-                raw = json.load(f)
-        except Exception as e:  # noqa: BLE001
-            self._finish("failed", error=f"could not read the benchmark json: {e!r}")
-            return
+            try:
+                with open(out_path, encoding="utf-8") as f:
+                    raw = json.load(f)
+            except Exception as e:  # noqa: BLE001
+                self._finish("failed", error=f"could not read the benchmark json: {e!r}")
+                return
         finally:
             try:
                 os.remove(out_path)
@@ -104,6 +112,12 @@ class Job:
 
         try:
             rec = store.record_from_raw(raw, source="local", note=self.note)
+            existing = {r["id"] for r in store.load_all(self.root)}
+            base_id = rec["id"]
+            suffix = 1
+            while rec["id"] in existing:
+                rec["id"] = f"{base_id}-{suffix}"
+                suffix += 1
             store.save(rec, self.root)
         except Exception as e:  # noqa: BLE001
             self._finish("failed", error=f"could not build the record: {e!r}")
@@ -120,7 +134,8 @@ class Job:
             self.ended = time.time()
 
     def cancel(self):
-        p = self._proc
+        with self._lock:
+            p = self._proc
         if p is not None and p.poll() is None:
             try:
                 p.terminate()

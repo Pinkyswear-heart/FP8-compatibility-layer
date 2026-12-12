@@ -80,4 +80,5 @@ if __name__ == "__main__":
     print("\nms per call, RTX 2080 Ti (sm_75). 'bf16_native' is PyTorch BF16 (no tensor cores on "
           "Turing); tfp8 runs on FP16 tensor cores with FP32 accumulate.")
     if a.json:
-        json.dump(res, open(a.json, "w"), indent=1)
+        with open(a.json, "w", encoding="utf-8") as fh:
+            json.dump(res, fh, indent=1)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 
 SCHEMA = 1
@@ -154,14 +155,36 @@ def record_from_raw(raw: dict, *, source: str, note: str = "", when: float | Non
     }
 
 
+def _record_path(rid: str, root: str) -> str:
+    root_abs = os.path.abspath(root)
+    parts = rid.split("/")
+    if len(parts) != 2 or any(not p or p in (".", "..") or "\\" in p or ":" in p for p in parts):
+        raise ValueError(f"invalid record id: {rid!r}")
+    path = os.path.abspath(os.path.join(root_abs, *parts) + ".json")
+    try:
+        inside = os.path.commonpath([root_abs, path]) == root_abs
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(f"record id escapes root: {rid!r}")
+    return path
+
+
 def save(rec: dict, root: str) -> str:
-    d = os.path.join(root, rec["id"].split("/")[0])
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(root, *rec["id"].split("/")) + ".json"
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(rec, f, indent=1, ensure_ascii=False)
-    os.replace(tmp, path)
+    path = _record_path(rec["id"], root)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -191,7 +214,7 @@ def load_all(root: str) -> list[dict]:
 
 
 def delete(rid: str, root: str) -> bool:
-    path = os.path.join(root, *rid.split("/")) + ".json"
+    path = _record_path(rid, root)
     if os.path.isfile(path):
         os.remove(path)
         return True

@@ -186,7 +186,7 @@ function renderChart(metric, recs) {
       svg.appendChild(el("text", { x: padL + 4, y: cy + barH / 2 + 3.5,
                                    fill: cssVar("--text-muted"), "font-size": 11 }, ["未测"]));
       band.addEventListener("mousemove", (e) => showTip(e,
-        `<div class="t-key">${escapeHtml(name)}</div><div>${metric.label}：未测</div>`));
+        `<div class="t-key">${escapeHtml(name)}</div><div>${escapeHtml(metric.label)}：未测</div>`));
       band.addEventListener("mouseleave", hideTip);
       return;
     }
@@ -206,8 +206,8 @@ function renderChart(metric, recs) {
     band.addEventListener("mousemove", (e) => showTip(e,
       `<div class="t-key"><span class="t-dot" style="background:${colorOf(item.rec)}"></span>` +
       `${escapeHtml(name)}</div>` +
-      `<div>${metric.label}：<span class="t-val">${fmt(item.v, metric.unit)}</span> ${metric.unit}</div>` +
-      `<div class="t-key">${item.rec.when ? item.rec.when.replace("T", " ") : ""}` +
+      `<div>${escapeHtml(metric.label)}：<span class="t-val">${fmt(item.v, metric.unit)}</span> ${escapeHtml(metric.unit)}</div>` +
+      `<div class="t-key">${escapeHtml(item.rec.when ? item.rec.when.replace("T", " ") : "")}` +
       `${item.rec.note ? " · " + escapeHtml(item.rec.note) : ""}</div>`));
     band.addEventListener("mouseleave", hideTip);
   });
@@ -367,10 +367,14 @@ function renderChips() {
     chip.querySelector(".x").addEventListener("click", async (e) => {
       e.stopPropagation();
       if (!confirm(`删除 ${labelOf(r)} 的这条记录？`)) return;
-      await api(`/api/records/${r.id}`, { method: "DELETE" });
-      state.records = state.records.filter((x) => x.id !== r.id);
-      state.selected = state.selected.filter((x) => x !== r.id);
-      renderAll();
+      try {
+        await api(`/api/records/${r.id}`, { method: "DELETE" });
+        state.records = state.records.filter((x) => x.id !== r.id);
+        state.selected = state.selected.filter((x) => x !== r.id);
+        renderAll();
+      } catch (err) {
+        alert(`删除失败：${err.message || err}`);
+      }
     });
     host.appendChild(chip);
   }
@@ -394,10 +398,13 @@ function setJobView(j) {
        done: `完成 ${j.elapsed_s || 0}s`, failed: "失败" }[j.status] || j.status);
   logEl.textContent = j.log_tail || "";
   logEl.scrollTop = logEl.scrollHeight;
+  const errEl = document.getElementById("job-error");
   if (j.error) {
-    const e = document.getElementById("job-error");
-    e.textContent = j.error;
-    e.hidden = false;
+    errEl.textContent = j.error;
+    errEl.hidden = false;
+  } else {
+    errEl.textContent = "";
+    errEl.hidden = true;
   }
   document.getElementById("btn-cancel").hidden = j.status !== "running";
 }
@@ -448,7 +455,13 @@ async function startRun() {
 }
 
 async function cancelRun() {
-  await api("/api/job/cancel", { method: "POST" });
+  try {
+    await api("/api/job/cancel", { method: "POST" });
+  } catch (e) {
+    const errEl = document.getElementById("job-error");
+    errEl.textContent = String(e.message || e);
+    errEl.hidden = false;
+  }
   pollJob();
 }
 

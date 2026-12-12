@@ -28,8 +28,15 @@ FORMATS = {
 _LUT = {}
 
 
+def _dev_key(device):
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is None:
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(d)
+
+
 def lut(fmt, device):
-    key = (fmt, str(device))
+    key = (fmt, _dev_key(device))
     if key not in _LUT:
         path = os.path.join(HERE, "..", FORMATS[fmt][2])
         bits = np.fromfile(path, dtype=np.uint16).view(np.float16)
@@ -48,7 +55,9 @@ def decode(q, fmt):
 
 
 def _scale(amax, fmt, ue8m0):
-    s = amax / FORMATS[fmt][1]
+    # Clamp below float32 min normal so tiny nonzero subnormals (e.g. 1e-42 / 57344 -> 0.0)
+    # never produce a zero scale -> 0/0 NaN or log2(0) = -inf.
+    s = (amax / FORMATS[fmt][1]).clamp_min(torch.finfo(torch.float32).tiny)
     s = torch.where(amax > 0, s, torch.ones_like(s))
     if ue8m0:  # power of two, rounded up so amax never overflows
         s = torch.exp2(torch.ceil(torch.log2(s)))
@@ -65,10 +74,12 @@ def fake_quant(x, fmt, granularity, dim, ue8m0=False):
         s = _scale(x.abs().amax(), fmt, ue8m0)
         q = encode(x / s, fmt)
         return decode(q, fmt).float() * s, q
-    assert granularity == "block"
+    if granularity != "block":
+        raise ValueError(f"unsupported granularity {granularity!r}; expected 'none', 'tensor', or 'block'")
     xt = x.movedim(dim, -1)
     shp = xt.shape
-    assert shp[-1] % BLOCK == 0, f"contraction dim {shp[-1]} not a multiple of {BLOCK}"
+    if shp[-1] % BLOCK != 0:
+        raise ValueError(f"contraction dim {shp[-1]} not a multiple of {BLOCK}")
     xb = xt.reshape(*shp[:-1], shp[-1] // BLOCK, BLOCK)
     s = _scale(xb.abs().amax(-1, keepdim=True), fmt, ue8m0)
     q = encode(xb / s, fmt)
@@ -90,6 +101,7 @@ class _FP8LinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, b, recipe):
         ctx.recipe = recipe
+        ctx.has_bias = b is not None
         ctx.save_for_backward(x, w)
         y = recipe.q(x, recipe.fwd, -1) @ recipe.q(w, recipe.fwd, -1).t()
         return y + b if b is not None else y
@@ -107,7 +119,8 @@ class _FP8LinearFn(torch.autograd.Function):
         nz = gy != 0
         r.stats["grad_nonzero"] += int(nz.sum())
         r.stats["grad_flushed"] += int((nz & (gq_out == 0)).sum())
-        return gx, gw, gy.sum(0), None
+        gb = gy.sum(0) if ctx.has_bias else None
+        return gx, gw, gb, None
 
 
 class FP8Linear(torch.nn.Linear):

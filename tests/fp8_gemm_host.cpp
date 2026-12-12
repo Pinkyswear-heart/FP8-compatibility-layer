@@ -193,7 +193,8 @@ static void dump_lut(const char* path, const Fp8Format& f) {
     uint16_t lut[256];
     fp8_build_lut(f, lut);
     FILE* fp = fopen(path, "wb");
-    fwrite(lut, 2, 256, fp);
+    if (!fp) { fprintf(stderr, "dump_lut: cannot open %s for writing\n", path); exit(1); }
+    if (fwrite(lut, 2, 256, fp) != 256) { fprintf(stderr, "dump_lut: short write to %s\n", path); fclose(fp); exit(1); }
     fclose(fp);
 }
 

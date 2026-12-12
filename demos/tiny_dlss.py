@@ -86,10 +86,10 @@ def grid(h, w, B, step=1.0, off=0.5):
 
 
 def gt_frame(t, P, B):
+    xx, yy = grid(H, W, B, off=0)
     acc = 0
     for a in range(3):
         for b in range(3):
-            xx, yy = grid(H, W, B, off=0)
             acc = acc + render(xx + (a + 0.5) / 3, yy + (b + 0.5) / 3, t, P)[0]
     return acc / 9
 
@@ -210,8 +210,8 @@ def train(net, steps, B=4):
 
 
 def psnr(a, b):
-    mse = ((a.clamp(0, 1) - b) ** 2).flatten(1).mean(1)
-    return (10 * torch.log10(1 / mse)).mean().item()
+    mse = ((a.clamp(0, 1) - b) ** 2).flatten(1).mean(1).clamp_min(1e-12)
+    return (10 * torch.log10(1.0 / mse)).mean().item()
 
 
 @torch.no_grad()

@@ -188,7 +188,7 @@ def run(cfg_size=32, dim=256, depth=4, heads=8, steps=20, plan=False):
     pipe = tfp8.prepare_model(pipe, "image", tfp8.FP8Config(profile="image_safe", fmt="e4m3fn"))
     bytes_fp8 = sum(weight_bytes(pipe).values())
     if plan:
-        print(tfp8.report(pipe))
+        tfp8.report(pipe)
     sample(pipe, 2, img=cfg_size)                      # warmup (also loads the NVRTC module)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()

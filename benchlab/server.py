@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import threading
 import webbrowser
 from http import server as http_server
 from urllib.parse import parse_qs, urlparse
@@ -29,24 +30,27 @@ STATIC = os.path.join(HERE, "static")
 REPO = os.path.dirname(HERE)
 DEFAULT_ROOT = os.path.join(REPO, "benchlab", "records")
 
-_ID_RE = re.compile(r"^[a-z0-9-]+/\d{8}T\d{6}$")
+_ID_RE = re.compile(r"^[a-z0-9-]+/\d{8}T\d{6}(?:-\d+)?$")
 
 
 class State:
     def __init__(self, root: str):
         self.root = root
         self.job: Job | None = None
+        self._lock = threading.Lock()
         os.makedirs(root, exist_ok=True)
 
     def current_job(self) -> Job | None:
-        return self.job
+        with self._lock:
+            return self.job
 
     def start(self, only, note) -> Job:
-        if self.job is not None and self.job.status == "running":
-            raise RuntimeError("a benchmark is already running")
-        self.job = Job(root=self.root, repo=REPO, only=only, note=note)
-        self.job.start()
-        return self.job
+        with self._lock:
+            if self.job is not None and self.job.status == "running":
+                raise RuntimeError("a benchmark is already running")
+            self.job = Job(root=self.root, repo=REPO, only=only, note=note)
+            self.job.start()
+            return self.job
 
 
 def _json(handler, obj, code=200):
@@ -60,12 +64,21 @@ def _json(handler, obj, code=200):
 
 
 def _read_json(handler) -> dict:
-    n = int(handler.headers.get("Content-Length") or 0)
-    if n <= 0:
+    raw_len = handler.headers.get("Content-Length")
+    try:
+        n = int(raw_len) if raw_len is not None else 0
+    except ValueError as e:
+        raise ValueError("invalid Content-Length") from e
+    if n < 0:
+        raise ValueError("negative Content-Length")
+    if n == 0:
         return {}
     if n > 64 << 20:
         raise ValueError("body too large")
-    return json.loads(handler.rfile.read(n).decode("utf-8"))
+    data = json.loads(handler.rfile.read(n).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
 
 
 def _public(rec: dict) -> dict:
@@ -119,13 +132,21 @@ class Handler(http_server.BaseHTTPRequestHandler):
         try:
             if u.path == "/api/run":
                 body = _read_json(self)
-                only = body.get("only") or None
+                only = body.get("only")
                 if only is not None:
+                    if not isinstance(only, list) or not all(isinstance(s, str) for s in only):
+                        return _json(self, {"error": "only must be a list of section names"}, 400)
                     only = [s for s in only if s in
                             {"bw", "decode", "encode", "gemv", "gemm", "floor"}]
                     if not only:
                         return _json(self, {"error": "no valid sections"}, 400)
-                job = self.state.start(only, body.get("note") or "")
+                note = body.get("note") or ""
+                if not isinstance(note, str):
+                    return _json(self, {"error": "note must be a string"}, 400)
+                try:
+                    job = self.state.start(only, note)
+                except RuntimeError as e:
+                    return _json(self, {"error": str(e)}, 409)
                 return _json(self, job.snapshot())
             if u.path == "/api/job/cancel":
                 job = self.state.current_job()
@@ -134,39 +155,62 @@ class Handler(http_server.BaseHTTPRequestHandler):
                 return _json(self, job.snapshot() if job else {"status": "idle"})
             if u.path == "/api/import":
                 body = _read_json(self)
-                raw = body.get("raw") or body
+                raw = body.get("raw") if "raw" in body else body
                 if not isinstance(raw, dict) or "sections" not in raw:
                     return _json(self, {"error": "expected a tests/bench_transcode.py json"}, 400)
-                rec = store.record_from_raw(raw, source="import", note=body.get("note") or "")
-                if any(r["id"] == rec["id"] for r in store.load_all(self.state.root)):
-                    rec["id"] += "-1"
+                note = body.get("note") or ""
+                if not isinstance(note, str):
+                    return _json(self, {"error": "note must be a string"}, 400)
+                rec = store.record_from_raw(raw, source="import", note=note)
+                existing = {r["id"] for r in store.load_all(self.state.root)}
+                base_id = rec["id"]
+                suffix = 1
+                while rec["id"] in existing:
+                    rec["id"] = f"{base_id}-{suffix}"
+                    suffix += 1
                 store.save(rec, self.state.root)
                 return _json(self, _public(rec))
             if u.path == "/api/compare":
                 body = _read_json(self)
                 ids = body.get("ids") or []
+                if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                    return _json(self, {"error": "ids must be a list of strings"}, 400)
                 recs = {r["id"]: r for r in store.load_all(self.state.root)}
                 chosen = [recs[i] for i in ids if i in recs]
                 return _json(self, store.compare(chosen))
             return _json(self, {"error": "not found"}, 404)
+        except (ValueError, UnicodeDecodeError) as e:
+            return _json(self, {"error": str(e)}, 400)
         except Exception as e:  # noqa: BLE001
             return _json(self, {"error": repr(e)}, 500)
 
     def do_DELETE(self):
-        path = urlparse(self.path).path
-        if not path.startswith("/api/records/"):
-            return _json(self, {"error": "not found"}, 404)
-        rid = path[len("/api/records/"):].rstrip("/")
-        if not _ID_RE.match(rid):
-            return _json(self, {"error": "bad id"}, 400)
-        ok = store.delete(rid, self.state.root)
-        return _json(self, {"ok": ok}, 200 if ok else 404)
+        try:
+            path = urlparse(self.path).path
+            if not path.startswith("/api/records/"):
+                return _json(self, {"error": "not found"}, 404)
+            rid = path[len("/api/records/"):].rstrip("/")
+            if not _ID_RE.match(rid):
+                return _json(self, {"error": "bad id"}, 400)
+            ok = store.delete(rid, self.state.root)
+            return _json(self, {"ok": ok}, 200 if ok else 404)
+        except ValueError as e:
+            return _json(self, {"error": str(e)}, 400)
+        except Exception as e:  # noqa: BLE001
+            return _json(self, {"error": repr(e)}, 500)
 
     # ------------------------------------------------------------------ static
     def _static(self, rel: str):
         rel = rel.lstrip("/")
-        full = os.path.normpath(os.path.join(STATIC, rel))
-        if not full.startswith(os.path.normpath(STATIC)) or not os.path.isfile(full):
+        if not rel or "\\" in rel or ":" in rel or os.path.isabs(rel):
+            return _json(self, {"error": "not found"}, 404)
+        static_root = os.path.abspath(STATIC)
+        full = os.path.abspath(os.path.join(static_root, rel))
+        try:
+            inside = os.path.commonpath([full, static_root]) == static_root
+        except ValueError:
+            inside = False
+        if not inside or not os.path.isfile(full):
             return _json(self, {"error": "not found"}, 404)
         ctype = {".html": "text/html; charset=utf-8",
                  ".js": "text/javascript; charset=utf-8",
