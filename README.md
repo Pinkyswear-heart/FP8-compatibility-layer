@@ -1,31 +1,46 @@
 # FP8 Compatibility Layer
 
-在**没有原生 FP8 硬件**的 NVIDIA Turing 显卡（RTX 2080 Ti，sm_75）上运行 FP8 模型的兼容层。
+在**没有原生 FP8 / FP4 硬件**的 NVIDIA Turing 显卡（RTX 2080 Ti，sm_75）上运行 **FP8、4-bit W4A16 与 TBF16** 模型的兼容层及多精度实测工具。
 
-FP8 权重以 `uint8` 编码 + FP32 scale 的形式常驻显存。融合路径在 kernel 内解码，分块路径用有大小上限的临时工作区解码。两条路径都用 FP32 累加，无需常驻 FP16 权重副本。
+低精度权重以紧凑编码 + 缩放因子常驻显存：融合路径在 kernel 内即时解码，分块路径在有上限的临时工作区内解码并喂给 FP16 Tensor Core（FP32 累加），无需常驻完整 FP16 权重副本。
 
-> 这个项目省的是**显存和带宽**，不是算力。Turing 没有 FP8 张量核，它不会让你得到“原生 FP8 速度”。具体数字见下方[实测结果](#实测结果rtx-2080-ti)。
+> 这个项目省的是**显存和带宽**，不是算力。Turing 没有 FP8 / FP4 张量核，它不会让你得到“原生 FP8 / FP4 算力”，但可以把原本 OOM 的 14B LLM 与 FLUX.1-dev 装进 11 GB 显存，并在带宽受限的 decode 阶段获得数倍提速。具体数字见下方[实测结果](#实测结果rtx-2080-ti)。
 
 > [!IMPORTANT]
 > **本项目只针对 NVIDIA GeForce RTX 2080 Ti。** 所有 kernel 的参数、性能数据和正确性验证都只在这张卡上做过。其他型号能否运行、结果是否正确、性能如何，目前都**尚不明确**，请勿直接套用。
 
 ## 特性
 
-- **七种 FP8 格式**，包括 E4M3FN、E5M2、E4M3FNUZ、E5M2FNUZ、E4M3-IEEE、E3M4 和 E2M5。对有 PyTorch 原生类型的格式，测试会逐一核对全部 256 个编码。
-- **编码器**：最近偶数舍入（RNE），超出范围时饱和到 ±max_finite，不会产生 inf。
-- **缩放粒度**：per-tensor、per-channel、per-K-group（32 / 128），scale 可以是 FP32 或 UE8M0（2 的幂）。
-- **融合反量化 kernel**：
-  - GEMV（M ≤ 8，用于 decode）
+- **17 种机器学习精度格式统一管理**（[precision_runtime.py](precision_runtime.py)）：
+  - **7 种 FP8 格式 + MXFP8 (`G=32`)**：`E4M3FN`、`E5M2`、`E4M3FNUZ`、`E5M2FNUZ`、`E4M3-IEEE`、`E3M4`（+6 dB）和 `E2M5`（最高 +10.3 dB）。对有 PyTorch 原生类型的格式，测试逐一核对全部 256 个编码；通用查表路径使用 512 B 共享内存缓存。
+  - **5 种 4-bit W4A16 格式**（[demos/nvfp4_demo.py](demos/nvfp4_demo.py)、[w4a16_formats.py](w4a16_formats.py)）：`NVFP4`（Blackwell `E2M1 + G=16 E4M3FN + FP32`，4.50 b/w）、`MXFP4`（OCP `G=32 E8M0`，4.25 b/w）、`NF4`（QLoRA 16 档分位点，共享内存查表）、`INT4-Sym` 与 `INT4-Asym`。共 27 个 NVRTC `sm_75` 核函数，全部零寄存器溢出（`LocalB = 0`）。
+  - **5 种原生高精度 + `TBF16`**：`FP16`、`BF16`、`TBF16`、`FP32`、`TF32`。`TBF16` 通过 2 的幂次逐行缩放借壳 Turing FP16 Tensor Core，保持 BF16 动态范围且大矩阵比原生 BF16 快 **8.1×**。
+- **编码器与缩放粒度**：最近偶数舍入（RNE）+ 饱和防 Inf；支持 per-tensor、per-channel、per-K-group（16 / 32 / 64 / 128），scale 支持 FP32、FP16、E4M3FN 与 UE8M0（2 的幂）。
+- **融合反量化与有界分块 kernel**：
+  - GEMV（低 M decode）与 `NVFP4` 融合 `tc16 / tc32` Tensor Core 核
   - 64×64 WMMA GEMM，带寄存器预取双缓冲
-  - chunked 路径将 FP16 反量化权重和 cuBLAS 的 FP32 累加结果放进同一块工作区，默认上限 32 MiB
-- **`tfp8` 运行库**：可以直接替换 `nn.Linear` 的 `FP8Linear`。它按 M 自动选择计算路径，输出出现 NaN/Inf 时自动回退，还会检测 tied weight，并逐模块规划哪些层量化、哪些保持原精度。
-- **不依赖 nvcc**：kernel 由 NVRTC 在运行时编译，再用 ctypes 调 `cuLaunchKernel` 启动。这样可以绕开 Windows 上 MSVC 版本比 CUDA 新导致 nvcc 崩溃的问题。
+  - 有界 `chunked` 路径（[tfp8/_chunked.py](tfp8/_chunked.py)）将 FP16 反量化权重和 cuBLAS FP32 累加缓冲放进同一块工作区（默认上限 32 MiB）
+- **`tfp8` 运行库**：可直接替换 `nn.Linear` 的 `FP8Linear`，按 M 自动选路，支持 NaN/Inf 自动回退、tied weight 检测与逐模块精度规划。
+- **真实场景 AI 画图引擎（文生图 / 图生图）**（[image_scenarios.py](image_scenarios.py)）：支持本地 `.safetensors` / Diffusers 预训练权重热替换，以及零下载完整管线（TextEncoder + 8× Conv2d VAE + CFG + DiT/FLUX，支持 `txt2img` 与 `img2img`）。
+- **PySide6 桌面控制台**（[gui_switcher.py](gui_switcher.py) / [launch_gui.bat](launch_gui.bat)）：暗黑界面一键切换 17 种精度并同步配置，内置显存顾问及单层 / LLM / 文生图与图生图实测。
+- **不依赖 nvcc**：kernel 由 NVRTC 在运行时编译，再用 ctypes 调 `cuLaunchKernel` 启动，绕开 Windows 上 MSVC 版本与 CUDA 冲突导致 nvcc 崩溃的问题。
 - **FP8 训练数值模拟**：在小 Transformer 上对比 5 种 FP8 训练方案和 FP32 基线。
+
+## 更新说明（2026-12）
+
+相较上一版本（`52b0101`），本次更新包含以下主要改动：
+
+1. **FP8 多格式与分块内存预算**：扩展至 7 种 ML FP8 格式 + `MXFP8 (G=32)`；`tfp8_dequant_f16` 新增 512 B 共享内存 LUT 缓存；引入 [tfp8/_chunked.py](tfp8/_chunked.py) 统一 `workspace_mb` 有界工作区；[tests/test_tfp8.py](tests/test_tfp8.py) 扩展至 **40 项**回归门禁并全部通过。
+2. **新增 4-bit W4A16 与 `TBF16` 运行时**：新增 `NVFP4 / MXFP4 / NF4 / INT4-Sym / INT4-Asym` 27 个零溢出 `sm_75` 核函数与统一运行时 [precision_runtime.py](precision_runtime.py)。其中 `NF4` 码表迁入 `__shared__` 后 `4096² M=1` 提速 **2.92×**（`184.3 → 63.1 µs`）；`TBF16` 将 Turing 上 BF16 兼容计算从 `7.11 TF` 提升至 **57.70 TF（8.12×）**；单层权重显存相对 FP16 压缩 **72%–73%**，可在 11 GB 显存中运行 14B LLM 与 FLUX.1-dev。
+3. **新增真实场景 AI 画图测试（文生图 + 图生图）**：新增 [image_scenarios.py](image_scenarios.py)，支持 Diffusers 真实 UNet/DiT 权重热替换与零下载全流程管线（含 TextEncoder、VAE、CFG、`strength` 图生图），并在大模型构建后主动清理显存碎片，消除 Windows WDDM 换页抖动，FLUX.1-dev `1024²` 20 步文生图实测稳定在 **24.49 s**（图生图 12 步 **14.83 s**）。
+4. **新增 PySide6 图形化控制台**：新增 [gui_switcher.py](gui_switcher.py) 与 [launch_gui.bat](launch_gui.bat)，支持实时切换精度、查看显存估算与运行全套基准；修复 Windows Qt6 Fusion 暗黑模式下 `QComboBox` 下拉列表白底白字问题。
+5. **许可证变更为 `MITNC-1.0`**：[LICENSE](LICENSE) 由原 `MIT` 切换为 **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX: LicenseRef-MITNC-1.0`)**，保留一般 MIT 使用权限，同时排除 Anthropic, PBC 及其关联方/爬虫/训练评估管线的授权并保留 TDM 权利。
 
 ## 环境要求
 
 - **NVIDIA GeForce RTX 2080 Ti（Turing，sm_75）**：这是目前唯一支持的显卡。其他型号（包括其他 Turing 卡）的兼容性尚不明确
 - Python 3.10+、PyTorch（CUDA 版，需要带 `torch.float8_*` dtype 和 NVRTC）
+- 可选依赖：图形界面需 `PySide6`；Diffusers 预训练画图引擎需 `diffusers`、`transformers`、`safetensors`、`accelerate`
 - 只编译 C++ 宿主测试程序时才需要 MSVC（`cl`）
 
 ```bash
@@ -167,7 +182,33 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 
 ## 实测结果（RTX 2080 Ti）
 
-**单层 4096×4096 的延迟**（单位 ms，取中位数，`python -I tests/benchmark.py`）：
+**全格式单层实测（`12288×4096`，高斯分布 + 0.5% `8×` 离群值）**：
+
+| 精度格式 | 权重显存 | SNR | `M=1` Decode | `M=16` | `M=2048` 满载 |
+|---|---:|---:|---:|---:|---:|
+| `FP16` (cuBLAS) | 96.0 MB | 73.7 dB | 213.3 µs (472 GB/s) | 208.6 µs (7.72 TF) | 78.70 TF |
+| `BF16` (原生) | 96.0 MB | 55.4 dB | 270.7 µs | 934.8 µs (1.72 TF) | 7.11 TF |
+| **`TBF16` (Turing TC)** | 96.0 MB | 55.4 dB | 262.0 µs | **235.7 µs (6.83 TF, 3.97×)** | **57.70 TF (8.12× vs BF16)** |
+| `FP8 E4M3FN` (PC) | 48.0 MB (−50%) | 31.5 dB | ~102–170 µs | **108.0 µs (14.92 TF)** | 52.9–58.0 TF |
+| `FP8 E3M4` (PC) | 48.0 MB (−50%) | **37.5 dB (+6 dB)** | 110.6 µs | 134.6 µs (11.97 TF) | **58.65 TF** |
+| `MXFP8 E4M3` (`G=32`) | 54.0 MB (−44%) | 31.5 dB | 135.5 µs | 180.7 µs (8.91 TF) | 55.35 TF |
+| **`NVFP4` (`G=16 E4M3`)** | **27.0 MB (−72%)** | 20.5 dB | **57.0 µs (497 GB/s, 3.74×)** | **86.1 µs (18.70 TF, 2.42×)** | 57.72 TF |
+| `MXFP4` (`G=32 E8M0`) | **25.5 MB (−73%)** | 16.8 dB | **62.8 µs (3.40×)** | 1,321 µs *(chunked)* | **59.68 TF** |
+| `NF4` (`G=64` QLoRA) | **25.5 MB (−73%)** | 18.5 dB | 115.2 µs *(4096²: 63.1 µs)* | 1,406 µs *(chunked)* | 57.89 TF |
+| `INT4-Asym` (`G=128` AWQ) | **25.5 MB (−73%)** | 16.6 dB | **65.1 µs (3.28×)** | 1,404 µs *(chunked)* | **61.67 TF** |
+
+**端到端大尺寸推理实测（LLM CUDA Graph `@ctx=512` 与 AI 画图 `1024×1024` 完整管线）**：
+
+| 任务 / 模型 | 精度方案 | 峰值显存 | 实测速度 | 说明 |
+|---|---|---:|---|---|
+| **LLM 7.1B** | `FP8 E4M3FN` | 7,546 MB | Prefill `3,443 t/s` · `B=1` `51.0` · `B=8` `260.0 t/s` | Prefill 吞吐最高 |
+| **LLM 7.1B** | `NVFP4 (G16)` | 4,700 MB | Prefill `1,951 t/s` · `B=1` `57.9` · `B=8` **`298.8 t/s`** | 显存 −38%，并发最强 |
+| **LLM 7.1B** | `NF4 (G64)` | **4,516 MB** | Prefill `2,021 t/s` · `B=1` **`61.4 t/s`** · `B=8` `210.0 t/s` | 单用户吐字最快 |
+| **LLM 13.4B (14B 级)** | `NVFP4` / `NF4` | **8,449 / 8,056 MB** | `B=1` **`41.7 / 42.2 t/s`** · `B=8` `152.2 / 119.4 t/s` | FP16 与 FP8 均 OOM，4-bit 流畅运行 |
+| **SD3.5-M 1.81B (`1024²`)** | `FP8` / `NVFP4` | 2,454 / 1,948 MB | 文生图 20 步 `12.77 / 13.03 s` · 图生图 12 步 **`7.74 / 7.79 s`** | 含 TextEncoder + 8× VAE + CFG |
+| **FLUX.1-dev 11.83B (`1024²`)** | `NVFP4` (全 4-bit) | **7,090 MB** | 文生图 20 步 **`24.49 s`** · 图生图 12 步 **`14.83 s`** | FP16 / FP8 OOM，4-bit 零 Offload |
+
+**单层 4096×4096 早期路径对照**（单位 ms，取中位数，`python -I tests/benchmark.py`）：
 
 | M | BF16 | FP16 | 完整反量化 | tfp8 fused | tfp8 chunked |
 |---:|---:|---:|---:|---:|---:|
@@ -203,6 +244,7 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 ## 已知限制
 
 - `tfp8` 目前只支持 **W8A16**。W8A8 激活、FP8 KV Cache 会显式报 `NotImplementedError`，不会静默降级。
+- `MXFP4 / NF4 / INT4` 目前实现了 `M=1` GEMV 与大 `M` chunked 路径，尚未补齐类似 `NVFP4` 的融合 `tc16/tc32` 中批量 Tensor Core 核，因此 `M=16` 延迟偏高。
 - 融合 GEMM 是教学级 tile 实现（约 19–21 TFLOPS），远低于 cuBLAS FP16（约 76 TFLOPS）。M 大时默认走 chunked 路径。
 - 在 Windows/WDDM 上，经 ctypes 启动一次 kernel 就要约 28 µs，小层（≤16 MB）的 decode 只能达到 FP16 cuBLAS 的 0.86–1.01×。
 - `FP8Linear.from_fp8_checkpoint` 只校验 dtype 和 scale 形状，还没有对接任何社区 checkpoint 的真实 metadata 布局。
