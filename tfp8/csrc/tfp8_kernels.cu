@@ -1133,6 +1133,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) tfp8_gemm128_g(ARGS)  { (vo
 extern "C" __global__ void tfp8_dequant_f16(const u8* __restrict__ w, const __half* __restrict__ lut,
                                             const float* __restrict__ ws, __half* __restrict__ out,
                                             int N, int K, int G, int fmt) {
+    __shared__ __half sl[256];
+    if (__builtin_expect(fmt == FMT_LUT, 0)) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) sl[i] = lut[i];
+        __syncthreads();
+    }
+    const __half* lut_ptr = (fmt == FMT_LUT) ? sl : lut;
     const int nchunk = K >> 4;
     const int ng = K / G;
     const bool per_chan = (G == K);
@@ -1145,7 +1151,7 @@ extern "C" __global__ void tfp8_dequant_f16(const u8* __restrict__ w, const __ha
             const int col = c << 4;
             uint4 raw = ld_cs_u4(w + (u64)n * K + col);
             unsigned h2[8];
-            dec4x4(raw, fmt, lut, h2);
+            dec4x4(raw, fmt, lut_ptr, h2);
             const float s = per_chan ? s_pc : wsr[g_pow2 ? (col >> g_shift) : (col / G)];
             unsigned ho[8];
 #pragma unroll
@@ -1158,6 +1164,21 @@ extern "C" __global__ void tfp8_dequant_f16(const u8* __restrict__ w, const __ha
             *reinterpret_cast<uint4*>(o) = *reinterpret_cast<const uint4*>(&ho[0]);
             *reinterpret_cast<uint4*>(o + 8) = *reinterpret_cast<const uint4*>(&ho[4]);
         }
+    }
+}
+
+// Public FP32 reconstruction. One aligned word per lane, one scale per
+// four codes. Use the same LUT as the reference, including custom formats.
+extern "C" __global__ void tfp8_dequant_f32(const unsigned* q, const __half* lut,
+                                            const float* scales, float4* out,
+                                            int packs, int packs_per_group) {
+    for (u64 i = blockIdx.x * blockDim.x + threadIdx.x; i < packs; i += gridDim.x * blockDim.x) {
+        const unsigned v = q[i];
+        const float s = scales[(unsigned)i / (unsigned)packs_per_group];
+        out[i] = make_float4(__half2float(lut[v & 255]) * s,
+                             __half2float(lut[(v >> 8) & 255]) * s,
+                             __half2float(lut[(v >> 16) & 255]) * s,
+                             __half2float(lut[v >> 24]) * s);
     }
 }
 
@@ -1325,56 +1346,39 @@ extern "C" __global__ void tfp8_prep_f16(const __half* x, __half* x16, float* xs
 
 // ---------------------------------------------------------------- fused GPU weight quantization
 // Fused amax + scale (optional exact power-of-two ceil) + saturating RNE FP8 encode in one kernel:
-// zero FP32 full-weight temporary copies (~4x lower peak VRAM) and ~10x faster than multi-pass torch.
-__device__ __forceinline__ u8 enc_e4m3_rne(float x) {
-    unsigned u = __float_as_uint(x);
-    unsigned sign = (u >> 24) & 0x80u;
-    unsigned ax = u & 0x7FFFFFFFu;
-    if (ax > 0x7F800000u) return 0x7Fu;                  // NaN
-    float f = __uint_as_float(ax);
-    if (!(f < 448.0f)) return (u8)(sign | 0x7Eu);        // saturate to +-448
-    if (f < 0.015625f) {                                 // < 2^-6: subnormal, step 2^-9
-        int r = (int)rintf(f * 512.0f);
-        return (u8)(sign | (unsigned)r);
+// Encoding uses the format fields directly. The two-bit decode flags stay independent.
+struct QuantFormat {
+    int mbits, bias, nan_code;
+    float max_finite;
+};
+
+__device__ __forceinline__ u8 enc_fp8_rne(float x, QuantFormat fmt) {
+    if (isnan(x)) return (u8)fmt.nan_code;
+    const unsigned sign = (__float_as_uint(x) >> 24) & 0x80u;
+    const float ax = fminf(fabsf(x), fmt.max_finite);
+    const unsigned exp_offset = (127 - fmt.bias) << 23;
+    unsigned code;
+    if (__float_as_uint(ax) < exp_offset + (1u << 23)) {
+        // Subnormal spacing is 2^(1-bias-mbits). The product is exact, including
+        // the tie at the transition to the smallest normal.
+        const float inv_step = __uint_as_float((126 + fmt.bias + fmt.mbits) << 23);
+        code = __float2uint_rn(ax * inv_step);
+    } else {
+        // Rebase the exponent, then round the combined exponent and mantissa.
+        // Adding half an ulp minus one plus the retained low bit implements RNE
+        // and carries a rounded-up mantissa into the next exponent automatically.
+        const unsigned bits = __float_as_uint(ax) - exp_offset;
+        const int shift = 23 - fmt.mbits;
+        const unsigned round = (1u << (shift - 1)) - 1u + ((bits >> shift) & 1u);
+        code = (bits + round) >> shift;
     }
-    unsigned m = (u >> 20) & 7u;
-    unsigned rb = (u >> 19) & 1u;
-    unsigned sticky = (u & 0x7FFFFu) != 0u;
-    unsigned r = m + (rb & (sticky | (m & 1u)));
-    int e = (int)((u >> 23) & 0xFFu) - 127;
-    if (r == 8u) { r = 0u; e += 1; }
-    if (e > 8 || (e == 8 && r == 7u)) return (u8)(sign | 0x7Eu);
-    return (u8)(sign | (unsigned)((e + 7) << 3) | r);
+    // In FNUZ the negative-zero code is reserved for NaN.
+    return (fmt.nan_code == 0x80 && code == 0) ? 0 : (u8)(sign | code);
 }
 
-__device__ __forceinline__ u8 enc_e5m2_rne(float x) {
-    unsigned u = __float_as_uint(x);
-    unsigned sign = (u >> 24) & 0x80u;
-    unsigned ax = u & 0x7FFFFFFFu;
-    if (ax > 0x7F800000u) return 0x7Fu;                  // NaN
-    float f = __uint_as_float(ax);
-    if (!(f < 57344.0f)) return (u8)(sign | 0x7Bu);      // saturate to +-57344
-    if (f < 6.103515625e-5f) {                           // < 2^-14: subnormal, step 2^-16
-        int r = (int)rintf(f * 65536.0f);
-        return (u8)(sign | (unsigned)r);
-    }
-    unsigned m = (u >> 21) & 3u;
-    unsigned rb = (u >> 20) & 1u;
-    unsigned sticky = (u & 0xFFFFFu) != 0u;
-    unsigned r = m + (rb & (sticky | (m & 1u)));
-    int e = (int)((u >> 23) & 0xFFu) - 127;
-    if (r == 4u) { r = 0u; e += 1; }
-    if (e > 15) return (u8)(sign | 0x7Bu);
-    return (u8)(sign | (unsigned)((e + 15) << 2) | r);
-}
-
-__device__ __forceinline__ u8 enc_fp8_rne(float x, int fmt) {
-    return fmt == FMT_E4M3FN ? enc_e4m3_rne(x) : enc_e5m2_rne(x);
-}
-
-__device__ __forceinline__ float compute_quant_scale(float amax, int fmt, int pow2_scale) {
+__device__ __forceinline__ float compute_quant_scale(float amax, QuantFormat fmt, int pow2_scale) {
     if (amax == 0.f) return 1.f;
-    const float inv_max = (fmt == FMT_E4M3FN) ? (1.0f / 448.0f) : (1.0f / 57344.0f);
+    const float inv_max = __fdiv_rn(1.f, fmt.max_finite);
     const float tiny = __uint_as_float(0x00800000u);     // float32 min normal = 2^-126
     float s = fmaxf(amax * inv_max, tiny);
     if (pow2_scale) {
@@ -1386,14 +1390,17 @@ __device__ __forceinline__ float compute_quant_scale(float amax, int fmt, int po
     return s;
 }
 
-// Fast single-pass warp-per-group kernel for G == 128 (4 elements/lane, kept in registers).
-template <typename WT>
-__device__ void quantize_g128_impl(const WT* __restrict__ w, u8* __restrict__ q,
-                                   float* __restrict__ s_out, int num_groups, int fmt, int pow2_scale) {
-    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (warp_id >= num_groups) return;
-    const int lane = threadIdx.x & 31;
-    const u64 base = (u64)warp_id * 128ull + (u64)lane * 4ull;
+// Four elements per lane. A warp processes 4, 2 or 1 independent groups.
+// Tail groups return as whole subwarps; shuffles only name participating lanes.
+template <int G, typename WT>
+__device__ void quantize_warp_impl(const WT* __restrict__ w, u8* __restrict__ q,
+                                   float* __restrict__ s_out, int num_groups, QuantFormat fmt, int pow2_scale) {
+    constexpr int lanes = G / 4;
+    const int gid = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+    if (gid >= num_groups) return;
+    const int lane = threadIdx.x % lanes;
+    const u64 base = (u64)gid * G + lane * 4;
+    const unsigned mask = (0xffffffffu >> (32 - lanes)) << (threadIdx.x & (32 - lanes));
 
     float v[4];
     if constexpr (sizeof(WT) == 2) {
@@ -1410,13 +1417,17 @@ __device__ void quantize_g128_impl(const WT* __restrict__ w, u8* __restrict__ q,
         v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
     }
 
-    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    bool any_nan = isnan(v[0]) | isnan(v[1]) | isnan(v[2]) | isnan(v[3]);
-    any_nan = (__ballot_sync(0xffffffff, any_nan) != 0u);
+    // Unsigned magnitudes sort NaNs above infinity, so a single reduction
+    // propagates non-finite groups without mixing neighboring subwarps.
+    unsigned peak = 0;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
-    const float s = any_nan ? __int_as_float(0x7FC00000) : compute_quant_scale(amax, fmt, pow2_scale);
-    if (lane == 0) s_out[warp_id] = s;
+    for (int i = 0; i < 4; ++i) peak = max(peak, __float_as_uint(v[i]) & 0x7fffffffu);
+#pragma unroll
+    for (int o = lanes / 2; o > 0; o >>= 1)
+        peak = max(peak, __shfl_xor_sync(mask, peak, o, lanes));
+    const float s = peak > 0x7f800000u ? __int_as_float(0x7FC00000)
+                                      : compute_quant_scale(__uint_as_float(peak), fmt, pow2_scale);
+    if (lane == 0) s_out[gid] = s;
 
     const bool use_mul = (pow2_scale != 0) && (s < 1e37f);
     const float inv_s = use_mul ? (1.f / s) : 0.f;
@@ -1432,7 +1443,7 @@ __device__ void quantize_g128_impl(const WT* __restrict__ w, u8* __restrict__ q,
 template <typename WT>
 __device__ void quantize_block_impl(const WT* __restrict__ w, u8* __restrict__ q,
                                     float* __restrict__ s_out, int num_groups, int G,
-                                    int fmt, int pow2_scale) {
+                                    QuantFormat fmt, int pow2_scale) {
     const int gid = blockIdx.x;
     if (gid >= num_groups) return;
     const WT* wr = w + (u64)gid * G;
@@ -1545,16 +1556,27 @@ __device__ void quantize_block_impl(const WT* __restrict__ w, u8* __restrict__ q
     }
 }
 
-extern "C" __global__ void tfp8_quant_g128_f16(const __half* w, u8* q, float* s, int ng, int fmt, int p2)
-    { quantize_g128_impl<__half>(w, q, s, ng, fmt, p2); }
-extern "C" __global__ void tfp8_quant_g128_bf16(const __nv_bfloat16* w, u8* q, float* s, int ng, int fmt, int p2)
-    { quantize_g128_impl<__nv_bfloat16>(w, q, s, ng, fmt, p2); }
-extern "C" __global__ void tfp8_quant_g128_f32(const float* w, u8* q, float* s, int ng, int fmt, int p2)
-    { quantize_g128_impl<float>(w, q, s, ng, fmt, p2); }
+#define QUANT_ARGS int mbits, int bias, int nan_code, float max_finite, int p2
+#define QUANT_FWD QuantFormat{mbits, bias, nan_code, max_finite}, p2
 
-extern "C" __global__ void tfp8_quant_blk_f16(const __half* w, u8* q, float* s, int ng, int G, int fmt, int p2)
-    { quantize_block_impl<__half>(w, q, s, ng, G, fmt, p2); }
-extern "C" __global__ void tfp8_quant_blk_bf16(const __nv_bfloat16* w, u8* q, float* s, int ng, int G, int fmt, int p2)
-    { quantize_block_impl<__nv_bfloat16>(w, q, s, ng, G, fmt, p2); }
-extern "C" __global__ void tfp8_quant_blk_f32(const float* w, u8* q, float* s, int ng, int G, int fmt, int p2)
-    { quantize_block_impl<float>(w, q, s, ng, G, fmt, p2); }
+#define QUANT_WARP(G, TAG, WT) \
+extern "C" __global__ void tfp8_quant_g##G##_##TAG(const WT* w, u8* q, float* s, int ng, QUANT_ARGS) \
+    { quantize_warp_impl<G>(w, q, s, ng, QUANT_FWD); }
+
+QUANT_WARP(32, f16, __half)
+QUANT_WARP(32, bf16, __nv_bfloat16)
+QUANT_WARP(32, f32, float)
+QUANT_WARP(64, f16, __half)
+QUANT_WARP(64, bf16, __nv_bfloat16)
+QUANT_WARP(64, f32, float)
+QUANT_WARP(128, f16, __half)
+QUANT_WARP(128, bf16, __nv_bfloat16)
+QUANT_WARP(128, f32, float)
+#undef QUANT_WARP
+
+extern "C" __global__ void tfp8_quant_blk_f16(const __half* w, u8* q, float* s, int ng, int G, QUANT_ARGS)
+    { quantize_block_impl(w, q, s, ng, G, QUANT_FWD); }
+extern "C" __global__ void tfp8_quant_blk_bf16(const __nv_bfloat16* w, u8* q, float* s, int ng, int G, QUANT_ARGS)
+    { quantize_block_impl(w, q, s, ng, G, QUANT_FWD); }
+extern "C" __global__ void tfp8_quant_blk_f32(const float* w, u8* q, float* s, int ng, int G, QUANT_ARGS)
+    { quantize_block_impl(w, q, s, ng, G, QUANT_FWD); }

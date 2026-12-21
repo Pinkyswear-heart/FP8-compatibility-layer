@@ -31,3 +31,9 @@ dist/
 
 # benchlab: local measurement records and the import scratch
 benchlab/records/
+
+# Runtime model caches, generated outputs, and local switcher state
+models_cache/
+outputs/
+precision_config.json
+.precision_profile.json

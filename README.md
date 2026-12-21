@@ -2,7 +2,7 @@
 
 在**没有原生 FP8 硬件**的 NVIDIA Turing 显卡（RTX 2080 Ti，sm_75）上运行 FP8 模型的兼容层。
 
-FP8 权重以 `uint8` 编码 + FP32 scale 的形式常驻显存，在 kernel 的 tile 内用查表/位运算解码成 FP16，再交给 FP16 Tensor Core 做 FP32 累加。**全程不生成完整的 FP16 权重副本。**
+FP8 权重以 `uint8` 编码 + FP32 scale 的形式常驻显存。融合路径在 kernel 内解码，分块路径用有大小上限的临时工作区解码。两条路径都用 FP32 累加，无需常驻 FP16 权重副本。
 
 > 这个项目省的是**显存和带宽**，不是算力。Turing 没有 FP8 张量核，它不会让你得到“原生 FP8 速度”。具体数字见下方[实测结果](#实测结果rtx-2080-ti)。
 
@@ -11,13 +11,13 @@ FP8 权重以 `uint8` 编码 + FP32 scale 的形式常驻显存，在 kernel 的
 
 ## 特性
 
-- **两种 FP8 格式**：E4M3FN、E5M2。256 个编码全部与 `torch.float8_*` 逐位一致，包括 ±0、次正规数、NaN、inf。
+- **七种 FP8 格式**，包括 E4M3FN、E5M2、E4M3FNUZ、E5M2FNUZ、E4M3-IEEE、E3M4 和 E2M5。对有 PyTorch 原生类型的格式，测试会逐一核对全部 256 个编码。
 - **编码器**：最近偶数舍入（RNE），超出范围时饱和到 ±max_finite，不会产生 inf。
 - **缩放粒度**：per-tensor、per-channel、per-K-group（32 / 128），scale 可以是 FP32 或 UE8M0（2 的幂）。
 - **融合反量化 kernel**：
   - GEMV（M ≤ 8，用于 decode）
   - 64×64 WMMA GEMM，带寄存器预取双缓冲
-  - chunked 路径：先反量化到固定 32 MB workspace，再调用 cuBLAS，最后用一个融合 epilogue 收尾
+  - chunked 路径将 FP16 反量化权重和 cuBLAS 的 FP32 累加结果放进同一块工作区，默认上限 32 MiB
 - **`tfp8` 运行库**：可以直接替换 `nn.Linear` 的 `FP8Linear`。它按 M 自动选择计算路径，输出出现 NaN/Inf 时自动回退，还会检测 tied weight，并逐模块规划哪些层量化、哪些保持原精度。
 - **不依赖 nvcc**：kernel 由 NVRTC 在运行时编译，再用 ctypes 调 `cuLaunchKernel` 启动。这样可以绕开 Windows 上 MSVC 版本比 CUDA 新导致 nvcc 崩溃的问题。
 - **FP8 训练数值模拟**：在小 Transformer 上对比 5 种 FP8 训练方案和 FP32 基线。
@@ -38,7 +38,7 @@ pip install -r requirements.txt
 
 ```bash
 python -m tfp8                    # 自检 + 环境报告
-python -I tests/test_tfp8.py      # 19 项数值门禁
+python -I tests/test_tfp8.py      # 数值、分块显存和异常回退测试
 ```
 
 ### 在自己的模型上使用
@@ -70,6 +70,8 @@ fp8_layer = FP8Linear.from_linear(linear, fmt="e4m3fn", group_size=128)
 python -m tfp8.examples.demo_llm --size tiny                       # Llama 结构 LLM：显存、logits 一致性、prefill/decode
 python -m tfp8.examples.demo_image --size 64 --dim 512 --depth 8   # DiT 图像生成：显存、PSNR/SSIM、每步耗时
 python -I demos/tiny_dlss.py --steps 800                           # 自建时域超分小网络，用 W8A8 融合 GEMM 推理
+python -I demos/nvfp4_demo.py                                      # Blackwell NVFP4 (4.5 bit/w) W4A16 推理演示
+python -I gui_switcher.py                                          # 启动多精度图形化控制台（FP8 / 4-bit / 原生高精度 + 文生图/图生图实测）
 ```
 
 ## 原理
@@ -82,13 +84,13 @@ FP8 就是用 1 个字节表示一个浮点数。8 位怎么分给指数和尾�
 
 ![FP8 的两种位布局及解码方式](docs/img/fp8-formats.svg)
 
-真正写进 kernel 的还要再快一层：一次取 32 位（4 个码），用 2 次 `__vadd2` 加 2 次 `__byte_perm` 把 4 个值一起算出来，而不是逐字节分支判断。项目里也保留了 256 项查找表，但它只作为未知格式的兜底——实测随机访问查找表会触发共享内存 bank conflict，反而比位运算慢约 1.6 倍。
+CUDA 内核对 E4M3FN 和 E5M2 用位运算解码，另外五种格式各自使用 256 项查找表。
 
 ### 2. 核心思路：解码发生在 kernel 内部
 
 常规的量化推理库通常是两步走：先用一个反量化 kernel 把 FP8 权重还原成完整的 FP16 张量写回显存，再调用 cuBLAS 做矩阵乘。这样确实能用上 Tensor Core，但显存里同时躺着 FP8 和 FP16 两份权重，**压缩带来的显存收益当场就还回去了**。
 
-本项目把解码塞进矩阵乘 kernel 内部：每个线程块只在自己要算的那一小块（tile）上，把 FP8 搬进共享内存时顺手解码成 FP16，算完就丢。**全程没有任何完整的 FP16 权重被写回显存。**
+融合路径把解码放在矩阵乘 kernel 内部。每个线程块只解码自己要算的那一小块（tile），算完就丢。大矩阵还可选用下文的分块 cuBLAS 路径。
 
 ![常规反量化与融合解码的对比](docs/img/pipeline.svg)
 
@@ -116,6 +118,14 @@ q     = RNE(clamp(w / scale, -FP8_MAX, FP8_MAX))
 ![按 M 选路](docs/img/paths.svg)
 
 这也解释了为什么 M ≥ 256 反而要退回「先展开再 cuBLAS」：这时解码只占总时间的 8% 左右，而自己写的 tile GEMM 实在追不上 cuBLAS。
+
+#### 调整分块显存
+
+`FP8Config(workspace_mb=32)` 为单次分块推理设置 32 MiB 的工作区。对输入 `[M, K]` 和权重 `[N, K]`，运行时每次解码 `n` 个输出通道，再按 `m` 行输入复用这份权重。工作区共需 `2 × n × K + 4 × m × n` 字节。行缩放和偏置在写回输出时应用。NVFP4、MXFP4、NF4 和两种 INT4 的分块路径使用相同策略。
+
+调小工作区可降低显存峰值，也可能增加矩阵乘法次数。`workspace_mb=0` 保留最小分块模式，每块最多 64 个输出通道、256 行输入。预算不含输入、输出、激活转换、cuBLAS 内部缓冲或异常回退。并发调用各自使用工作区。
+
+在桌面控制台的单层实测中，**权重**显示模型存储开销，**临时峰值**显示预热后单次前向的 PyTorch 显存增量峰值扣除输出张量后的数值。FP8 的 NaN/Inf 检查只在前三次前向执行，因此预热后的测量不含检查耗时。
 
 ### 5. 为什么主要省显存，不当算力卖
 
@@ -147,7 +157,11 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 | `fp8_cuda.py` | 把 `fp8_gemm_kernel.cu` 接入 PyTorch 的最小 ctypes 绑定 |
 | `lut_e4m3fn.bin`、`lut_e5m2.bin` | 宿主测试程序导出的 256 项解码表 |
 | `train/` | FP8 训练数值模拟（`fp8_sim.py`）、对比实验（`train_compare.py`）、报告（`report.html`） |
-| `demos/` | `tiny_dlss.py`：时域超分 demo |
+| `demos/` | `tiny_dlss.py`：时域超分 demo；`nvfp4_demo.py`：NVFP4 (E2M1 + G=16 E4M3FN) W4A16 核函数与端到端演示 |
+| `w4a16_formats.py` | 5 种 4-bit W4A16 格式（NVFP4、MXFP4、NF4、INT4-Sym、INT4-Asym）与零溢出 `sm_75` 融合核 |
+| `precision_runtime.py` | 统一多精度运行时（7 种 FP8 + MXFP8 / 5 种 4-bit / 5 种原生高精度含 TBF16）与模型热替换 |
+| `image_scenarios.py` | 真实 AI 画图引擎：支持文生图（txt2img）与图生图（img2img），兼容 Diffusers 预训练权重与零下载完整管线 |
+| `gui_switcher.py`、`launch_gui.bat` | PySide6 暗黑桌面控制台：一键切换 17 种精度并运行单层 / LLM / 文生图与图生图实测 |
 | `tests/` | 数值门禁、GPU/CPU 基准、C++ 宿主测试驱动，详见 [tests/README.md](tests/README.md) |
 | `docs/` | C++ 核心、超分 demo 和训练实验的详细说明 |
 
@@ -196,4 +210,4 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 
 ## 许可证
 
-[MIT](LICENSE)
+[MITNC-1.0（MIT + NO CLAUDE License）](LICENSE)（`SPDX: LicenseRef-MITNC-1.0`）

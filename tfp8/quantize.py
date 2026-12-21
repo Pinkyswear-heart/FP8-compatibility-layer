@@ -6,7 +6,7 @@
 import torch
 
 from . import _ext
-from .formats import get_format
+from .formats import FORMATS, get_format
 
 
 def pow2_ceil(s: torch.Tensor) -> torch.Tensor:
@@ -27,7 +27,7 @@ def quantize_weight(w: torch.Tensor, fmt="e4m3fn", group_size=None, pow2_scale=T
     G = K if group_size is None else group_size
     if not isinstance(G, int) or isinstance(G, bool) or G <= 0 or (K > 0 and K % G):
         raise ValueError(f"K={K} not divisible by group_size={G}")
-    if w.is_cuda and w.dtype in _ext._TAG and f.name in _ext.FMT_ID and _ext.available():
+    if w.is_cuda and w.dtype in _ext._TAG and FORMATS.get(f.name) == f and _ext.available():
         return _ext.quantize_weight_cuda(w, f.name, G, pow2_scale)
     wg = w.float().reshape(N, K // G, G)
     amax = wg.abs().amax(-1)
@@ -36,16 +36,29 @@ def quantize_weight(w: torch.Tensor, fmt="e4m3fn", group_size=None, pow2_scale=T
         s = pow2_ceil(s)
     s = torch.where(amax == 0, torch.ones_like(s), s)
     q = (wg / s[..., None]).clamp(-f.max_finite, f.max_finite)
-    # torch's float8 cast is RNE; we clamp first so it never has to saturate.
-    q = q.to(f.torch_dtype).view(torch.uint8).reshape(N, K)
+    if f.torch_dtype is not None:
+        # torch's float8 cast is RNE; we clamp first so it never has to saturate.
+        q = q.to(f.torch_dtype).view(torch.uint8).reshape(N, K)
+    else:
+        from .formats import encode
+        q = encode(q, f).reshape(N, K)
     return q.contiguous(), s.contiguous(), G
 
 
 def dequantize_weight(q: torch.Tensor, s: torch.Tensor, fmt, group_size) -> torch.Tensor:
-    """Reference dequantization (float32). Never used on the hot path."""
+    """Reconstruct FP32 weights, preserving the PyTorch path for scale gradients."""
     from .formats import lut
     N, K = q.shape
-    v = lut(fmt, q.device)[q.long()].float().reshape(N, K // group_size, group_size)
+    table = lut(fmt, q.device)
+    if (q.is_cuda and q.dtype == torch.uint8 and s.dtype == torch.float32
+            and s.device == q.device and q.is_contiguous() and s.is_contiguous()
+            and not s.requires_grad and not s.is_neg() and not q.is_neg()
+            and 0 < q.numel() <= 4 * (2**31 - 1)
+            and q.data_ptr() % 4 == 0 and isinstance(group_size, int)
+            and group_size > 0 and group_size % 4 == 0 and K % group_size == 0
+            and s.shape == (N, K // group_size) and _ext.available()):
+        return _ext.dequantize_f32_cuda(q, table, s, group_size)
+    v = table[q.long()].float().reshape(N, K // group_size, group_size)
     return (v * s[..., None]).reshape(N, K)
 
 

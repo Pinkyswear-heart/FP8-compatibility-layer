@@ -12,7 +12,7 @@
 
 | 文件 | 类别 | 说明 |
 |---|---|---|
-| `test_tfp8.py` | 数值门禁 | tfp8 的 19 项门禁（pytest 兼容）；覆盖 GEMV / WMMA GEMM / chunked 三条路径 |
+| `test_tfp8.py` | 数值门禁 | 覆盖 GEMV、GEMM、分块 cuBLAS、工作区预算和异常回退（pytest 兼容） |
 | `test_fp8_sim.py` | 数值自检 | `train/fp8_sim.py` 的量化原语检查（编码器逐位一致、block 缩放、反向公式） |
 | `verify_lut.py` | 独立校验 | 把 C++ demo 导出的 `lut_*.bin` 与 `torch.float8_e4m3fn/e5m2` 逐位对比 |
 | `bench_transcode.py` | GPU 基准 | FP8 ↔ FP16 转译吞吐（带宽 / 解码 / 编码 / GEMV / GEMM / 地板），约 2 min |

@@ -105,10 +105,11 @@ def prepare_model(model: nn.Module, domain: str = "llm", config: FP8Config | Non
         raise ValueError(f"unsupported domain {domain!r}; expected one of {DOMAINS}")
     config = config or FP8Config(profile="llm_safe" if domain == "llm" else "image_safe")
     decisions = plan(model, domain, config)
-    mods = dict(model.named_modules())
     converted = 0
     for dcs in decisions:
-        mod = mods[dcs.name]
+        # A snapshot of named_modules() would keep every replaced FP16 layer
+        # alive until the entire FP8 model was allocated.
+        mod = model.get_submodule(dcs.name)
         if isinstance(mod, FP8Linear):
             continue
         if dcs.owner == "tfp8":

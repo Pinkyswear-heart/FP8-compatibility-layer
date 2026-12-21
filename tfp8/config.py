@@ -18,7 +18,7 @@ class FP8Config:
     pow2_scale: bool = True
     large_m: int = 256                  # M at/above which the large-M backend is used
     large_m_backend: str = "chunked"    # fused (WMMA kernel) | chunked (fixed-workspace dequant + cuBLAS)
-    workspace_mb: int = 32              # fixed workspace for the chunked backend
+    workspace_mb: int = 32              # MiB for FP16 weights + FP32 accumulator. 0 selects minimal tiles.
     nan_check: bool = True              # fall back a module (and log it) on NaN/Inf output
     extra_skip: list[str] = field(default_factory=list)
 

@@ -11,6 +11,8 @@ import threading
 
 import torch
 
+from .formats import FORMATS
+
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", "tfp8_kernels.cu")
 
 # Row widths that get their own kernel instantiation (must match GEMV_TAG in the .cu).
@@ -32,10 +34,10 @@ _NAMES = (
        for bm in (16, 32) for i in ("f16", "bf16") for sk in ("", "_sk")]
     + ["tfp8_gemm_f16", "tfp8_gemm_bf16", "tfp8_gemm_f32", "tfp8_gemm64_sk",
        "tfp8_gemm128_pc", "tfp8_gemm128_g", "tfp8_sk_reduce",
-       "tfp8_dequant_f16",
+       "tfp8_dequant_f16", "tfp8_dequant_f32",
        "tfp8_epilogue_f16", "tfp8_epilogue_bf16", "tfp8_epilogue_f32",
        "tfp8_prep_bf16", "tfp8_prep_f32", "tfp8_prep_f16",
-       "tfp8_quant_g128_f16", "tfp8_quant_g128_bf16", "tfp8_quant_g128_f32",
+       *[f"tfp8_quant_g{g}_{tag}" for g in (32, 64, 128) for tag in ("f16", "bf16", "f32")],
        "tfp8_quant_blk_f16", "tfp8_quant_blk_bf16", "tfp8_quant_blk_f32"]
 )
 _lock = threading.Lock()
@@ -47,6 +49,7 @@ GEMV_MAXM = 8
 GEMV_WARPS = 4
 GEMV_ROWS = 2      # output channels per warp (must match GEMV_ROWS in tfp8_kernels.cu)
 BM = BN = 64
+# Decode flags have only two bits. Other formats use the layer's LUT (id 2).
 FMT_ID = {"e4m3fn": 0, "e5m2": 1}
 _PREP = {torch.float16: "tfp8_prep_f16", torch.bfloat16: "tfp8_prep_bf16", torch.float32: "tfp8_prep_f32"}
 _TAG = {torch.float16: "f16", torch.bfloat16: "bf16", torch.float32: "f32"}
@@ -168,10 +171,12 @@ def _holders(ctypes, kinds):
 K_W8A16 = ("t",) * 7 + ("i",) * 6          # x, w, lut, ws, xs/partials, bias, y, M, N, K, G, has_bias, fmt/flags
 K_SK_RED = ("t",) * 5 + ("i",) * 6         # partials, ws, xs, bias, y, M, N, ng, split_k, has_bias, out_dt
 K_PREP = ("t", "t", "t", "i", "i", "f")    # x, x16, xs, M, K, target
-K_DEQ = ("t", "t", "t", "t", "i", "i", "i", "i")
+K_DEQ_F32 = ("t", "t", "t", "t", "i", "i")
+K_DEQ = K_DEQ_F32 + ("i", "i")
 K_EPI = ("t", "t", "t", "t", "i", "i", "i", "i", "i")
-K_QG128 = ("t", "t", "t", "i", "i", "i")   # w, q, s, num_groups, fmt, pow2
-K_QBLK = ("t", "t", "t", "i", "i", "i", "i")  # w, q, s, num_groups, G, fmt, pow2
+_Q_FORMAT = ("i", "i", "i", "f", "i")  # mbits, bias, nan_code, max_finite, pow2
+K_QWARP = ("t", "t", "t", "i") + _Q_FORMAT       # w, q, s, num_groups, ...
+K_QBLK = ("t", "t", "t", "i", "i") + _Q_FORMAT  # w, q, s, num_groups, G, ...
 
 _GEMM_SUFFIX = {torch.float16: "f16", torch.bfloat16: "bf16", torch.float32: "f32"}
 _OUT_DT_ID = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}
@@ -608,6 +613,15 @@ def dequant_into(out16, qweight, lut16, wscale, group_size, fmt="e4m3fn"):
     return out16
 
 
+def dequantize_f32_cuda(q, table, scales, group_size):
+    """Aligned contiguous inputs, validated by dequantize_weight."""
+    packs = q.numel() // 4
+    out = torch.empty(q.shape, dtype=_F32, device=q.device)
+    _launch("tfp8_dequant_f32", (min(65535, (packs + 255) // 256), 1, 1), (256, 1, 1),
+            [q, table, scales, out, packs, group_size // 4], kinds=K_DEQ_F32, dev=q.get_device())
+    return out
+
+
 def quantize_weight_cuda(w, fmt, group_size, pow2_scale):
     """Fused GPU weight quantization: amax + scale + saturating RNE FP8 encode in one kernel."""
     dev = w.get_device()
@@ -623,14 +637,20 @@ def quantize_weight_cuda(w, fmt, group_size, pow2_scale):
         return q, s, G
     wc = w if w.is_contiguous() else w.contiguous()
     tag = _TAG[wc.dtype]
-    fmt_id = FMT_ID[fmt]
-    p2 = int(bool(pow2_scale))
-    if G == 128 and (wc.data_ptr() & (4 * wc.element_size() - 1)) == 0:
-        # 4 warps/block -> 4 groups/block, single pass in registers
-        _launch(f"tfp8_quant_g128_{tag}", ((num_groups + 3) >> 2, 1, 1), (128, 1, 1),
-                [wc, q, s, num_groups, fmt_id, p2], kinds=K_QG128, dev=dev)
+    f = FORMATS[fmt]
+    # Use the native cast's NaN for torch dtypes, and encode()'s for custom formats.
+    nan_code = 0x80 if f.fnuz else (0x7E if f.has_inf and f.torch_dtype is None else 0x7F)
+    params = (f.mbits, f.bias, nan_code, f.max_finite, int(bool(pow2_scale)))
+    if G in (32, 64, 128) and (wc.data_ptr() & (4 * wc.element_size() - 1)) == 0:
+        groups = 512 // G  # 128 threads, four elements per lane
+        _launch(f"tfp8_quant_g{G}_{tag}", ((num_groups + groups - 1) // groups, 1, 1), (128, 1, 1),
+                [wc, q, s, num_groups, *params], kinds=K_QWARP, dev=dev)
     else:
-        block = 256 if G >= 256 else 64
+        # The vectorized block kernel consumes eight values per thread.
+        if G % 8 == 0 and wc.data_ptr() % 16 == 0:
+            block = min(256, ((G + 255) // 256) * 32)
+        else:
+            block = 256 if G >= 256 else 64
         _launch(f"tfp8_quant_blk_{tag}", (num_groups, 1, 1), (block, 1, 1),
-                [wc, q, s, num_groups, G, fmt_id, p2], kinds=K_QBLK, dev=dev)
+                [wc, q, s, num_groups, G, *params], kinds=K_QBLK, dev=dev)
     return q, s, G

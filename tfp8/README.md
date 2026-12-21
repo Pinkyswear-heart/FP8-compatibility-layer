@@ -3,11 +3,11 @@
 > **注意：只针对 NVIDIA GeForce RTX 2080 Ti，其他型号尚不明确。**
 
 按 `tfp8-llm-image-solution.md` 实现的 W8A16 演示：FP8 权重常驻显存（uint8 + f32 scale），
-在 tile 内解码成 FP16 后走 Tensor Core / FP32 FMA，**不生成完整 FP16 权重**。
+融合内核在 tile 内解码成 FP16 后走 Tensor Core / FP32 FMA。分块推理的临时显存可通过 `workspace_mb` 调整。
 
 ```
 python -m tfp8                              # 自检 + 环境报告
-python -I tests/test_tfp8.py                # 14 项数值门禁
+python -I tests/test_tfp8.py                # 运行时回归测试
 python -I tests/benchmark.py                # 单层 4096x4096 各路径对比
 python -m tfp8.examples.demo_llm --size tiny
 python -m tfp8.examples.demo_image --size 64 --dim 512 --depth 8
@@ -18,14 +18,22 @@ python -I tests/bench_cpu_transcode.py      # FP8 转译算力基准（CPU，纯
 
 > 测试/基准/构建脚本已从包内移到仓库顶层 `tests/`（分类说明见 `tests/README.md`）；`tfp8/` 只保留运行库与示例。以上命令在仓库根目录运行。
 
+## 权重转换和分块推理
+
+- CUDA 量化时，连续且对齐的 32、64、128 元素分组分别由 8、16、32 个线程处理。其他分组走通用内核。
+- `dequantize_weight` 返回 FP32 权重。对于连续、对齐且分组大小为 4 的倍数的 CUDA 权重，单个内核直接查表、缩放并写入输出。需要对缩放因子求梯度时保留 PyTorch 路径。
+- 分块推理使用 FP16 输入、无偏置且输出为 FP32 时，cuBLAS 直接写入输出，工作区只存放当前权重块。需要缩放、偏置或类型转换时仍使用 FP32 临时结果。
+- 用 `python -I tests/bench_transcode.py --only encode,decode` 复测权重转换。该测试单独报告 PyTorch 参考值和 CUDA 路径的吞吐量。端到端性能请用 `tests/benchmark.py` 评估。
+
 ## 目录
 
 | 文件 | 对应方案章节 | 内容 |
 |---|---|---|
-| `formats.py` | §4.1 / §5.1 | E4M3FN / E5M2 位段解码、256 项 LUT、RNE+饱和编码 |
-| `quantize.py` | §4.2–4.3 | 对称量化，per-channel / per-K-group(128) scale，可 2 的幂 |
+| `formats.py` | §4.1 / §5.1 | 七种 FP8 的位段解码、256 项 LUT、RNE+饱和编码 |
+| `quantize.py` | §4.2–4.3 | 对称量化，per-channel / per-K-group(32/64/128 等) scale，可 2 的幂 |
 | `csrc/tfp8_kernels.cu` | §5.2 / §5.4 | 融合 GEMV（M≤8）、融合 64×64 WMMA GEMM（寄存器预取双缓冲）、dequant、chunked 融合 epilogue、激活行缩放 |
 | `linear.py` | §5.2 / §9 | `FP8Linear`：按 M 分流，运行时 NaN 回退，FP8 checkpoint 入口 |
+| `_chunked.py` | §5.2 | 分块 cuBLAS 推理，FP16 权重和 FP32 累加结果共用工作区 |
 | `planner.py` | §6 / §7.3 / §8.2 | 逐模块选路、`precision_owner`、tied weight 检测 |
 | `_ext.py` | §5.2 | NVRTC 编译 + ctypes `cuLaunchKernel`（cached-arg 快路径） |
 | `examples/demo_llm.py` | §7 | Llama 结构 LLM：显存、logits 一致性、prefill/decode |
@@ -39,15 +47,16 @@ python -I tests/bench_cpu_transcode.py      # FP8 转译算力基准（CPU，纯
 
 ## 已验证
 
-19 项门禁全部通过（`python -I tests/test_tfp8.py`）：
+`python -I tests/test_tfp8.py` 覆盖以下场景。
 
 - E4M3FN / E5M2 **全部 256 个编码**与 `torch.float8_*` 逐位一致，含 ±0、次正规数、NaN、inf
 - 编码器 RNE 与 torch 一致，超范围饱和到 ±max_finite（不产生 inf）
 - GEMV / GEMM / chunked 三条路径，M ∈ {1,2,3,7,8,9,15,16,31,32,127,128,255,256,300}
-- N 尾 tile（N=200）、per-channel 与 per-K-group(128) scale、E4M3FN/E5M2、FP16/BF16 输出
+- N 尾 tile（N=200）、per-channel 与 per-K-group(32/64/128 等) scale、E4M3FN/E5M2、FP16/BF16 输出
 - 分组 scale 逐块应用（两组相差 1000 倍时仍与 FP64 参考一致）
 - 空张量、非连续输入、tied lm_head 不被量化、重复转换幂等、NaN 自动回退
 - chunked 路径按层的 fmt 解码（e5m2 不再被当作 e4m3fn），融合 epilogue 覆盖多 slice 列窗口 / 奇数 N / f16·bf16·f32 输出
+- 分块工作区预算、M 和 N 同时有尾块的行缩放及偏置、NaN 和正负无穷检测
 - fused GEMM 把组 scale 折进解码后的权重：2 的幂 scale 精确，非 2 的幂 scale 误差在 fp16 权重精度内（组 scale 跨度到 2^-20）；fused 支持 float32 输出
 - GEMV 预构建参数块快路径与通用路径逐位一致，buffer 替换 / 设备往返 / out_dtype 变化后不留失效指针；f16/bf16/f32 输入的 GEMV 都对照 FP64（fp32 输入曾只暂存一半 x）
 - 双缓冲 WMMA GEMM 的流水边界（K=32 单步、每步都是组边界、M/N 尾）；prep kernel 的行 amax 是块级最大值（离群值不溢出）

@@ -600,18 +600,27 @@ def section_decode(micro):
                "N": NN, "K": KK, "fmt": fmt, "group": GG, "MB": nn / 2 ** 20}
         # bit-exact against the torch reference on the first 8 rows
         if NN >= 8:
-            rr = dequantize_weight(qq[:8], ss[:8], fmt, GG).half()
+            decoded = lutx[qq[:8].long()].float().view(8, KK // GG, GG)
+            rr = (decoded * ss[:8, :, None]).reshape(8, KK).half()
+            del decoded
             rec["bit_exact_8rows"] = bool(torch.equal(oo[:8], rr))
             del rr
         res["production"][label] = rec
         _print_rate(f"prod dequant {label:29s}", st, bytes_=3 * nn, elems=nn)
         del qq, ss, oo, lutx
 
-    # -- tfp8 reference decode (LUT gather + fp32 multiply) on the same 45.1 M weights
-    st = gpu_time_auto(lambda: dequantize_weight(q, s, "e4m3fn", G), rounds=5)
-    res["torch"]["dequantize_weight_45M"] = {**st,
-                                             **rate(st, bytes_=3 * n, elems=n)}
-    _print_rate("tfp8 torch ref dequant 45.1M", st, bytes_=3 * n, elems=n)
+    # Count payload bytes (one byte per code, four per output, one FP32 scale per group).
+    def torch_reference():
+        return (lut16[q.long()].float().view(N, K // G, G) * s[..., None]).view(N, K)
+
+    payload = 5 * n + 4 * s.numel()
+    for key, fn in (("production", lambda: dequantize_weight(q, s, "e4m3fn", G)),
+                    ("torch", torch_reference)):
+        st = gpu_time_auto(fn, rounds=5)
+        res[key]["dequantize_weight_45M"] = {**st, **rate(st, bytes_=payload, elems=n)}
+        _print_rate(f"{key} dequant FP32 45.1M", st, bytes_=payload, elems=n)
+    res["checks"]["production_fp32_exact"] = bool(torch.equal(
+        dequantize_weight(q, s, "e4m3fn", G), torch_reference()))
 
     st = gpu_time_auto(lambda: lut16[q.long()], rounds=5)
     res["torch"]["lut_gather_45M"] = {**st, **rate(st, bytes_=3 * n, elems=n)}
@@ -690,15 +699,20 @@ def section_encode(micro):
     del x16, x32, out8
 
     # production path: tfp8 quantize_weight (whole checkpoint conversion, GPU)
-    for (NN, KK, Gg, label) in [(4096, 4096, 128, "4096x4096 g128"),
+    for (NN, KK, Gg, label) in [(4096, 4096, 32, "4096x4096 g32"),
+                                (4096, 4096, 64, "4096x4096 g64"),
+                                (4096, 4096, 128, "4096x4096 g128"),
+                                (4096, 4096, 256, "4096x4096 g256"),
+                                (4096, 4096, 512, "4096x4096 g512"),
                                 (4096, 4096, None, "4096x4096 perchan"),
                                 (11008, 4096, 128, "11008x4096 g128")]:
         w = torch.randn(NN, KK, device=DEV).bfloat16()
         st = gpu_time_auto(lambda: quantize_weight(w, "e4m3fn", Gg))
         nn = NN * KK
+        payload = 3 * nn + 4 * (nn // (Gg or KK))
         res["quantize_gpu"][label] = {**st,
-                                      **rate(st, bytes_=2 * nn, elems=nn)}
-        _print_rate(f"gpu quantize_weight {label:22s}", st, bytes_=2 * nn, elems=nn)
+                                      **rate(st, bytes_=payload, elems=nn)}
+        _print_rate(f"gpu quantize_weight {label:22s}", st, bytes_=payload, elems=nn)
         del w
     return res
 

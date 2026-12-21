@@ -27,7 +27,9 @@ def _same(a, b):
 
 
 def test_lut_all_256_codes_match_torch():
-    for f in (E4M3FN, E5M2):
+    for f in tfp8.FORMATS.values():
+        if f.torch_dtype is None:
+            continue
         codes = torch.arange(256, dtype=torch.uint8)
         ref = codes.view(f.torch_dtype).float()
         assert _same(decode(codes, f), ref), f.name
@@ -53,6 +55,40 @@ def test_encode_matches_torch_rne_and_saturates():
         assert torch.equal(encode(x, f), ref), f.name
         big = encode(torch.tensor([1e9, -1e9]), f)
         assert decode(big, f).tolist() == [f.max_finite, -f.max_finite]   # saturate, never inf
+
+
+def test_all_format_rounding_boundaries():
+    """Check both sides of every tie, including subnormals, carries and unsigned zero."""
+    for f in tfp8.FORMATS.values():
+        values = decode(torch.arange(128, dtype=torch.uint8), f)
+        values = values[torch.isfinite(values)]
+        assert values[-1] == f.max_finite
+        lo = torch.arange(len(values) - 1, dtype=torch.uint8)
+        pos = torch.cat((lo, lo + (lo & 1), lo + 1))
+        neg = pos | 0x80
+        if f.fnuz:
+            neg[pos == 0] = 0
+        expected = torch.cat((pos, neg))
+        for dtype in (torch.float64, torch.float32):
+            mid = ((values[1:] + values[:-1]) / 2).to(dtype)
+            x = torch.cat((mid.nextafter(values[:-1].to(dtype)), mid, mid.nextafter(values[1:].to(dtype))))
+            x = torch.cat((x, -x))
+            assert torch.equal(encode(x, f), expected), (f.name, dtype)
+            if CUDA:
+                assert torch.equal(encode(x.cuda(), f).cpu(), expected), (f.name, dtype, "cuda")
+        special = encode(torch.tensor([-0., math.inf, -math.inf, math.nan]), f)
+        assert special[0] == (0 if f.fnuz else 128)
+        assert decode(special[1:3], f).tolist() == [f.max_finite, -f.max_finite]
+        assert f.is_nan(special[3])
+        if CUDA:
+            # Put max_finite at the end of each group to force unit scale.
+            w = torch.full((x.numel() // 127 + 1, 128), f.max_finite, device="cuda")
+            w[:, :127] = torch.nn.functional.pad(x.float(), (0, w.shape[0] * 127 - x.numel())).view(-1, 127)
+            for g in (128, None):
+                q, s, _ = tfp8.quantize_weight(w.reshape(1, -1), f, g)
+                assert (s == 1).all()
+                got = q.view(-1, 128)[:, :127].flatten()[:x.numel()]
+                assert torch.equal(got.cpu(), expected), (f.name, g)
 
 
 def test_activation_scaling_is_exact_power_of_two():
@@ -166,6 +202,73 @@ def test_chunked_formats_dtypes_and_slices():
         tol = 2.0 ** -11 * ref.abs() + 1e-4 * ref.abs().max() + 1e-6
         assert ((y - ref).abs() <= tol).all(), f"N={N} multi-slice chunked mismatch"
         assert f.stats["chunked"] == 1
+
+
+def test_chunked_workspace_budget():
+    from tfp8._chunked import _tile_shape
+
+    for M in (1, 127, 4096, 16384, 1000000):
+        for N in (1, 77, 128, 4096, 11008):
+            for K in (32, 320, 4096, 32768):
+                for mb in (1, 8, 32):
+                    m, n = _tile_shape(M, N, K, mb)
+                    assert 0 < m <= M and 0 < n <= N
+                    assert 2 * n * K + 4 * m * n <= mb << 20, (M, N, K, mb)
+    assert _tile_shape(1000000, 129, 512, 0) == (256, 64)
+
+
+def test_chunked_direct_fp32_output():
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    torch.manual_seed(82)
+    x = torch.randn(327, 1024, device="cuda", dtype=torch.float16)
+    lin = nn.Linear(1024, 537, bias=False, device="cuda", dtype=torch.float16)
+    f = FP8Linear.from_linear(lin, group_size=64, out_dtype=torch.float32)
+    ref = x.double() @ f.dequantized_weight().half().double().t()
+    for mb, calls in ((0, 9), (1, 2), (32, 1)):
+        f.workspace_mb = mb
+        with patch.object(_ext, "epilogue_into", side_effect=AssertionError), \
+                patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as deq:
+            y = f(x)
+        assert deq.call_count == calls and y.dtype == torch.float32
+        torch.testing.assert_close(y.double(), ref, atol=2e-5, rtol=1e-5)
+
+
+def test_chunked_reuses_scratch_across_both_tails():
+    """The last row and column tiles both need their own activation scales and biases."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    from tfp8._chunked import _tile_shape
+
+    torch.manual_seed(79)
+    M, N, K = 2049, 521, 256
+    bm, bn = _tile_shape(M, N, K, 1)
+    assert bm < M and bn < N and M % bm and N % bn
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    x[bm:] *= 16
+    x16, xs = activation_to_fp16(x)
+    lin = nn.Linear(K, N, device="cuda", dtype=torch.float16)
+    f = FP8Linear.from_linear(lin, fmt="e4m3fnuz", group_size=32, workspace_mb=1)
+    f.out_dtype = torch.float32
+    mm = torch.mm
+    seen = set()
+
+    def trace(a, b, *, out_dtype, out):
+        storage = out.untyped_storage()
+        assert storage.data_ptr() == b.untyped_storage().data_ptr()
+        assert storage.nbytes() <= 1 << 20
+        assert out.dtype == out_dtype == torch.float32
+        seen.add(storage.data_ptr())
+        return mm(a, b, out_dtype=out_dtype, out=out)
+
+    with patch("torch.mm", new=trace), patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as deq:
+        y = f(x.reshape(3, -1, K)).reshape(M, N)
+    assert len(seen) == 1 and deq.call_count == math.ceil(N / bn)
+    ref = (x16.double() * xs.double()[:, None]) @ f.dequantized_weight().double().t()
+    ref += f.bias_f32.double()
+    torch.testing.assert_close(y.double(), ref, atol=2e-5, rtol=1e-5)
 
 
 def test_gemm_pipeline_edges():
@@ -312,6 +415,29 @@ def test_planner_policy_and_tied_weights():
     assert isinstance(again.layers[0].q_proj, FP8Linear)
 
 
+def test_prepare_releases_source_layers_and_adopts_buffers():
+    import weakref
+    from unittest.mock import patch
+
+    model = nn.ModuleDict({name: nn.Linear(128, 128) for name in ("q_proj", "k_proj", "v_proj")})
+    refs = [weakref.ref(layer.weight) for layer in model.values()]
+    outputs = []
+
+    def trace(*args):
+        if outputs:
+            assert refs[len(outputs) - 1]() is None, "previous source weight still held"
+        q, s, g = tfp8.quantize_weight(*args)
+        outputs.append((q, s))
+        return q, s, g
+
+    with patch("tfp8.linear.quantize_weight", new=trace):
+        tfp8.prepare_model(model, config=tfp8.FP8Config(min_features=128))
+    assert len(outputs) == 3
+    for layer, (q, s) in zip(model.values(), outputs):
+        assert layer.qweight is q and layer.weight_scale is s
+        assert not s.requires_grad and not layer.bias_f32.requires_grad
+
+
 def test_checkpoint_compat_mode_keeps_codes():
     q = torch.randint(0, 256, (64, 128), dtype=torch.uint8)
     q[E4M3FN.is_nan(q.int())] = 0
@@ -366,6 +492,18 @@ def test_launch_slot_kinds_are_isolated():
         _ext._LAUNCH.pop((dev, name), None)
 
 
+def test_finite_check_extremes():
+    from tfp8.linear import _all_finite
+
+    for device in (("cpu", "cuda") if CUDA else ("cpu",)):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            t = torch.full((257, 513), torch.finfo(dtype).max, device=device, dtype=dtype)
+            assert _all_finite(t) and _all_finite(t[:0])
+            for v in (math.nan, -math.inf, math.inf):
+                t[-1, -1] = v
+                assert not _all_finite(t), (device, dtype, v)
+
+
 def test_nan_fallback():
     if not CUDA:
         return
@@ -381,12 +519,12 @@ def test_gpu_decode_all_256_codes():
     including +-0, subnormals, +-inf and +-NaN (e4m3fn 0x7F/0xFF used to decode as +-480)."""
     if not CUDA:
         return
-    for f in (E4M3FN, E5M2):
+    for f in tfp8.FORMATS.values():
         codes = torch.arange(256, dtype=torch.uint8, device="cuda").reshape(16, 16)
         out = torch.empty(16, 16, dtype=torch.float16, device="cuda")
         s = torch.ones(16, 1, dtype=torch.float32, device="cuda")
         _ext.dequant_into(out, codes, lut(f, "cuda"), s, 16, f.name)
-        ref = codes.view(f.torch_dtype).to(torch.float16)
+        ref = decode(codes, f).half() if f.torch_dtype is None else codes.view(f.torch_dtype).half()
         assert _same(out, ref), f"GPU 256-code decode mismatch for {f.name}"
 
 
@@ -398,7 +536,7 @@ def test_fused_quantize_weight_matches_reference():
     from tfp8.quantize import pow2_ceil, quantize_weight
 
     def ref_quant(w, fmt, G, pow2):
-        f = E4M3FN if fmt == "e4m3fn" else E5M2
+        f = tfp8.get_format(fmt)
         N, K = w.shape
         Gg = K if G is None else G
         wg = w.float().reshape(N, K // Gg, Gg)
@@ -407,19 +545,61 @@ def test_fused_quantize_weight_matches_reference():
         if pow2:
             s = pow2_ceil(s)
         s = torch.where(amax == 0, torch.ones_like(s), s)
-        q = (wg / s[..., None]).clamp(-f.max_finite, f.max_finite).to(f.torch_dtype).view(torch.uint8).reshape(N, K)
-        return q.contiguous(), s.contiguous(), Gg
+        vals = (wg / s[..., None]).clamp(-f.max_finite, f.max_finite)
+        q = vals.to(f.torch_dtype).view(torch.uint8) if f.torch_dtype is not None else encode(vals, f)
+        return q.reshape(N, K).contiguous(), s.contiguous(), Gg
 
     torch.manual_seed(17)
-    for fmt in ("e4m3fn", "e5m2"):
+    for fmt in tfp8.FORMATS:
         for dt in (torch.float16, torch.bfloat16, torch.float32):
-            for G in (None, 32, 128):
+            for G in (None, 32, 64, 128, 256):
                 for p2 in (True, False):
                     w = torch.randn(96, 512, device="cuda", dtype=dt)
                     w[0, :] = 0.0
                     q, s, gg = quantize_weight(w, fmt, G, p2)
                     qr, sr, ggr = ref_quant(w, fmt, G, p2)
                     assert gg == ggr and torch.equal(s, sr) and torch.equal(q, qr), (fmt, dt, G, p2)
+
+
+def test_quantize_partial_warps_and_special_groups():
+    if not CUDA:
+        return
+    torch.manual_seed(81)
+    for g in (32, 64, 128, 256, 768):
+        w = torch.randn(19, g, dtype=torch.float16, device="cuda")
+        w[0, -1] = float("nan")
+        w[2, 0] = float("inf")
+        w[3].zero_()
+        w[-1].mul_(32)
+        # A one-element offset forces the scalar block implementation.
+        unaligned = w.new_empty(w.numel() + 1)[1:].view_as(w).copy_(w)
+        for p2 in (True, False):
+            q, s, _ = tfp8.quantize_weight(w, group_size=g, pow2_scale=p2)
+            qr, sr, _ = tfp8.quantize_weight(unaligned, group_size=g, pow2_scale=p2)
+            assert _same(s, sr) and torch.equal(q, qr), (g, p2)
+
+
+def test_dequantize_f32_codes_and_fallbacks():
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    q = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(5, 3)
+    for fmt in tfp8.FORMATS:
+        values = lut(fmt, q.device)[q.long()].float()
+        for g in (4, 12, 128, 768):
+            s = torch.linspace(-1, 1, q.numel() // g, device="cuda").view(len(q), -1)
+            with patch.object(_ext, "dequantize_f32_cuda", wraps=_ext.dequantize_f32_cuda) as fast:
+                out = tfp8.dequantize_weight(q, s, fmt, g)
+                assert fast.call_count == 1
+            assert _same(out, values * s.repeat_interleave(g, dim=1)), (fmt, g)
+    q = q[:, :12].contiguous().clamp_max(120)
+    for codes in (q, q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q), q.t().contiguous().t()):
+        for g in (3, 4):
+            s = torch.ones(len(q), 12 // g, device="cuda")
+            ref = lut("e4m3fn", q.device)[q.long()].float()
+            assert _same(tfp8.dequantize_weight(codes, s, "e4m3fn", g), ref)
+            tfp8.dequantize_weight(codes, s.requires_grad_(), "e4m3fn", g).sum().backward()
+            assert torch.equal(s.grad, ref.view(len(q), -1, g).sum(-1))
 
 
 def test_gemm_128_tile_and_fp16_passthrough():

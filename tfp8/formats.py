@@ -1,7 +1,16 @@
 """FP8 formats: bit-field decode, LUT construction, RNE + saturating encode.
 
+Covers all standard machine learning FP8 formats:
+  * e4m3fn   : OCP / NVIDIA Hopper·Ada·Blackwell (4e3m, bias=7, no inf, max=448, torch.float8_e4m3fn)
+  * e5m2     : OCP / NVIDIA / IEEE-like          (5e2m, bias=15, inf+nan, max=57344, torch.float8_e5m2)
+  * e4m3fnuz : PyTorch / AMD MI300 / Graphcore   (4e3m, bias=8, no inf, 0x80=NaN, max=240, torch.float8_e4m3fnuz)
+  * e5m2fnuz : PyTorch / AMD MI300 / Graphcore   (5e2m, bias=16, no inf, 0x80=NaN, max=57344, torch.float8_e5m2fnuz)
+  * e4m3_ieee: Classic IEEE-style E4M3           (4e3m, bias=7, inf+nan, max=240)
+  * e3m4     : High-precision ML weight format   (3e4m, bias=3, no inf, max=30.0)
+  * e2m5     : Ultra-high-precision weight fmt   (2e5m, bias=1, no inf, max=7.75)
+
 Everything here is pure PyTorch and runs on CPU or CUDA; it is the numerical reference for
-the CUDA kernels. Formats are never mixed: each has its own table.
+the CUDA kernels. Formats are never mixed: each has its own 256-entry FP16 LUT.
 """
 from dataclasses import dataclass
 
@@ -14,11 +23,14 @@ class Fp8Format:
     ebits: int
     mbits: int
     bias: int
-    has_inf: bool          # E5M2 is IEEE-like; E4M3FN has no inf
+    has_inf: bool                  # True for IEEE-like formats (e5m2, e4m3); False for FN / FNUZ
     max_finite: float
-    torch_dtype: torch.dtype
+    torch_dtype: torch.dtype | None
+    fnuz: bool = False             # True for FNUZ formats (no -0; 0x80 is the sole NaN, 0x7F/0xFF are finite)
 
     def is_nan(self, c: torch.Tensor) -> torch.Tensor:
+        if self.fnuz:
+            return c == 0x80
         e = (c >> self.mbits) & ((1 << self.ebits) - 1)
         m = c & ((1 << self.mbits) - 1)
         emax = (1 << self.ebits) - 1
@@ -27,17 +39,30 @@ class Fp8Format:
         return (e == emax) & (m == (1 << self.mbits) - 1)
 
 
-E4M3FN = Fp8Format("e4m3fn", 4, 3, 7, False, 448.0, torch.float8_e4m3fn)
-E5M2 = Fp8Format("e5m2", 5, 2, 15, True, 57344.0, torch.float8_e5m2)
-FORMATS = {f.name: f for f in (E4M3FN, E5M2)}
+E4M3FN = Fp8Format("e4m3fn", 4, 3, 7, False, 448.0, torch.float8_e4m3fn, fnuz=False)
+E5M2 = Fp8Format("e5m2", 5, 2, 15, True, 57344.0, torch.float8_e5m2, fnuz=False)
+E4M3FNUZ = Fp8Format(
+    "e4m3fnuz", 4, 3, 8, False, 240.0, getattr(torch, "float8_e4m3fnuz", None), fnuz=True
+)
+E5M2FNUZ = Fp8Format(
+    "e5m2fnuz", 5, 2, 16, False, 57344.0, getattr(torch, "float8_e5m2fnuz", None), fnuz=True
+)
+E4M3_IEEE = Fp8Format("e4m3_ieee", 4, 3, 7, True, 240.0, None, fnuz=False)
+E3M4 = Fp8Format("e3m4", 3, 4, 3, False, 30.0, None, fnuz=False)
+E2M5 = Fp8Format("e2m5", 2, 5, 1, False, 7.75, None, fnuz=False)
+
+FORMATS = {f.name: f for f in (E4M3FN, E5M2, E4M3FNUZ, E5M2FNUZ, E4M3_IEEE, E3M4, E2M5)}
+FORMAT_ALIASES = {"e3m4fn": "e3m4", "e2m5fn": "e2m5"}
 
 
 def get_format(fmt) -> Fp8Format:
     if isinstance(fmt, Fp8Format):
         return fmt
-    if fmt not in FORMATS:
-        raise ValueError(f"unsupported FP8 format {fmt!r}; expected one of {sorted(FORMATS)}")
-    return FORMATS[fmt]
+    if isinstance(fmt, str):
+        key = FORMAT_ALIASES.get(fmt.lower(), fmt.lower())
+        if key in FORMATS:
+            return FORMATS[key]
+    raise ValueError(f"unsupported FP8 format {fmt!r}; expected one of {sorted(FORMATS)}")
 
 
 def decode(codes: torch.Tensor, fmt) -> torch.Tensor:
@@ -76,35 +101,36 @@ def lut(fmt, device="cpu") -> torch.Tensor:
     return _LUT_CACHE[key]
 
 
-_FINITE_CACHE = {}
+_THRESHOLD_CACHE = {}
 
 
-def _finite_table(f: Fp8Format, device):
-    """Cached (finite_codes, finite_values_f64) for non-negative FP8 codes on `device`."""
-    key = (f.name, _dev_key(device))
-    if key not in _FINITE_CACHE:
-        table = decode(torch.arange(128, dtype=torch.uint8), f).double()
-        finite = torch.isfinite(table)
-        codes = torch.arange(128, dtype=torch.int64)[finite].to(device)
-        vals = table[finite].to(device)
-        _FINITE_CACHE[key] = (codes, vals)
-    return _FINITE_CACHE[key]
+def _rounding_thresholds(f: Fp8Format, device, dtype):
+    """Last input rounding down at each boundary between adjacent positive codes."""
+    key = (f, _dev_key(device), dtype)
+    if key not in _THRESHOLD_CACHE:
+        # Finite non-negative codes are consecutive from zero. Every midpoint is
+        # exactly representable in FP32. searchsorted(left) gives ties to the
+        # lower code, so shift the odd lower codes' thresholds down by one ULP.
+        values = decode(torch.arange(128, dtype=torch.uint8, device="cpu"), f)
+        values = values[torch.isfinite(values)].to(dtype)
+        mid = (values[:-1] + values[1:]) * 0.5
+        odd = mid[1::2]
+        odd.copy_(torch.nextafter(odd, torch.zeros_like(odd)))
+        _THRESHOLD_CACHE[key] = mid.to(device)
+    return _THRESHOLD_CACHE[key]
 
 
 def encode(x: torch.Tensor, fmt) -> torch.Tensor:
-    """float -> uint8 codes. Round-to-nearest-even, saturating to +-max_finite (never produces
-    inf), NaN -> canonical NaN. Matches torch's `.to(float8)` for in-range values."""
+    """Round to nearest even, saturating infinities and overflow to the maximum finite code."""
     f = get_format(fmt)
-    xd = x.double()
-    ax = xd.abs().clamp(max=f.max_finite)
-    codes, vals = _finite_table(f, x.device)  # monotone increasing in code
-    hi = torch.searchsorted(vals, ax.reshape(-1).contiguous()).clamp(max=len(vals) - 1)
-    lo = (hi - 1).clamp(min=0)
-    dlo = ax.reshape(-1) - vals[lo]
-    dhi = vals[hi] - ax.reshape(-1)
-    pick_hi = (dhi < dlo) | ((dhi == dlo) & (codes[hi] % 2 == 0))
-    q = torch.where(pick_hi, codes[hi], codes[lo]).reshape(x.shape)
-    q = q | (torch.signbit(xd).to(torch.int64) << 7)
-    nan_code = 0x7F if not f.has_inf else 0x7E
-    q = torch.where(torch.isnan(xd), torch.full_like(q, nan_code), q)
-    return q.to(torch.uint8)
+    # Preserve FP64 values immediately adjacent to a tie. Lower precision
+    # inputs are exact in FP32, so no full-sized FP64 intermediates are needed.
+    xf = x if x.dtype == torch.float64 else x.float()
+    thresholds = _rounding_thresholds(f, x.device, xf.dtype)
+    q = torch.searchsorted(thresholds, xf.abs().contiguous(), out_int32=True).to(torch.uint8)
+    negative = torch.signbit(xf)
+    if f.fnuz:
+        negative.logical_and_(q != 0)  # FNUZ reserves 0x80 for NaN.
+    q.bitwise_or_(negative.to(torch.uint8) << 7)
+    nan_code = 0x80 if f.fnuz else (0x7E if f.has_inf else 0x7F)
+    return q.masked_fill_(torch.isnan(xf), nan_code)

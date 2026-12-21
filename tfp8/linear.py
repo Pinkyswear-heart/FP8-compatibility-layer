@@ -3,29 +3,28 @@
 Execution paths, chosen per call by M = number of activation rows:
   M <= 8           fused GEMV  (decode FP8 on read, FP32 FMA)
   8 < M < large_m  fused WMMA GEMM (decode in tile, FP16 tensor core, FP32 accumulate)
-  M >= large_m     'fused' as above, or 'chunked': decode N-slices into a fixed FP16
-                   workspace and run cuBLAS. The workspace is bounded (default 32 MB) and
-                   shared by all layers, so a full FP16 weight is never materialised.
+  M >= large_m     'fused' as above, or 'chunked': FP16 weight slices and FP32 cuBLAS
+                   results share a single bounded workspace (default 32 MiB).
   CPU / no NVRTC   PyTorch reference (dequantize + matmul)
 """
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import _ext
+from ._chunked import chunked_linear
 from .formats import get_format, lut
 from .quantize import activation_to_fp16, dequantize_weight, quantize_weight
 
-_WORKSPACE = {}  # device -> fp16 buffer. Module-global and shared: not re-entrant / thread-safe,
-# so do not run chunked forwards concurrently (multi-stream / multi-thread).
 
-
-def _workspace(device, numel):
-    buf = _WORKSPACE.get(device)
-    if buf is None or buf.numel() < numel:
-        buf = torch.empty(numel, dtype=torch.float16, device=device)
-        _WORKSPACE[device] = buf
-    return buf
+def _all_finite(t):
+    # The infinity norm propagates NaN and both infinities without allocating
+    # a full-size abs tensor and boolean masks during the first three forwards.
+    if t.is_cuda and t.is_floating_point() and t.numel():
+        return math.isfinite(torch.linalg.vector_norm(t, ord=math.inf).item())
+    return bool(torch.isfinite(t).all())
 
 
 class FP8Linear(nn.Module):
@@ -33,7 +32,7 @@ class FP8Linear(nn.Module):
 
     def __init__(self, in_features, out_features, bias=True, fmt="e4m3fn", group_size=None,
                  out_dtype=torch.bfloat16, large_m=256, large_m_backend="chunked",
-                 workspace_mb=32, nan_check=True, device=None):
+                 workspace_mb=32, nan_check=True, device=None, *, _quantized=None):
         super().__init__()
         if in_features <= 0 or out_features <= 0:
             raise ValueError(f"in_features and out_features must be > 0, got ({in_features}, {out_features})")
@@ -51,8 +50,19 @@ class FP8Linear(nn.Module):
         self.large_m, self.large_m_backend = large_m, large_m_backend
         self.workspace_mb, self.nan_check = workspace_mb, nan_check
         ng = in_features // self.group_size
-        self.register_buffer("qweight", torch.zeros(out_features, in_features, dtype=torch.uint8, device=device))
-        self.register_buffer("weight_scale", torch.ones(out_features, ng, dtype=torch.float32, device=device))
+        if _quantized is None:
+            q = torch.zeros(out_features, in_features, dtype=torch.uint8, device=device)
+            s = torch.ones(out_features, ng, dtype=torch.float32, device=device)
+        else:
+            # from_linear owns these fresh outputs. Register them directly to avoid a
+            # second full weight allocation and a device-to-device copy per layer.
+            q, s = _quantized
+            if (q.shape != (out_features, in_features) or q.dtype != torch.uint8
+                    or s.shape != (out_features, ng) or s.dtype != torch.float32
+                    or q.device != s.device or q.device != device):
+                raise ValueError("invalid quantized weight buffers")
+        self.register_buffer("qweight", q)
+        self.register_buffer("weight_scale", s)
         self.register_buffer("bias_f32", torch.zeros(out_features, dtype=torch.float32, device=device) if bias else None)
         self._nan_checks = 0
         self.fallback = None        # nn.Linear set by the planner when the module had to back off
@@ -108,14 +118,13 @@ class FP8Linear(nn.Module):
 
     @classmethod
     def from_linear(cls, lin: nn.Linear, fmt="e4m3fn", group_size=None, pow2_scale=True, **kw):
-        q, s, G = quantize_weight(lin.weight.data, fmt, group_size, pow2_scale)
+        w = lin.weight.detach()
+        q, s, G = quantize_weight(w, fmt, group_size, pow2_scale)
+        kw.setdefault("out_dtype", w.dtype if w.dtype in (torch.float16, torch.bfloat16) else torch.float16)
         m = cls(lin.in_features, lin.out_features, lin.bias is not None, fmt, G,
-                out_dtype=lin.weight.dtype if lin.weight.dtype in (torch.float16, torch.bfloat16) else torch.float16,
-                device=lin.weight.device, **kw)
-        m.qweight.copy_(q)
-        m.weight_scale.copy_(s)
+                device=w.device, _quantized=(q, s), **kw)
         if lin.bias is not None:
-            m.bias_f32.copy_(lin.bias.data.float())
+            m.bias_f32.copy_(lin.bias.detach())
         return m
 
     @classmethod
@@ -123,7 +132,15 @@ class FP8Linear(nn.Module):
         """Compatibility mode: take an existing FP8 checkpoint's codes and scales verbatim."""
         if qweight.dim() != 2:
             raise ValueError(f"from_fp8_checkpoint expected 2D qweight [N, K], got shape {tuple(qweight.shape)}")
-        if qweight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        _native_fp8_dtypes = tuple(
+            dt for dt in (
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+                getattr(torch, "float8_e4m3fnuz", None),
+                getattr(torch, "float8_e5m2fnuz", None),
+            ) if dt is not None
+        )
+        if qweight.dtype in _native_fp8_dtypes:
             want = get_format(fmt).torch_dtype
             if qweight.dtype != want:
                 raise ValueError(f"checkpoint dtype {qweight.dtype} does not match declared fmt {fmt}")
@@ -164,30 +181,19 @@ class FP8Linear(nn.Module):
         return dequantize_weight(self.qweight, self.weight_scale, self.fmt, self.group_size)
 
     def _chunked(self, x16, xs):
-        """Large M: decode at most `workspace` elements of W at a time, cuBLAS FP16 GEMM per slice.
-
-        Each slice's FP32 cuBLAS result goes straight through one fused epilogue kernel
-        (row scale + bias + output cast) into its column window of y: no full-size FP32 buffer,
-        no strided slice copy, no separate mul_/add_/.to() passes.
-        """
-        N, K = self.qweight.shape
-        rows = min(N, max(64, ((max(0, self.workspace_mb) << 20) // 2 // K) // 64 * 64))
-        ws = _workspace(x16.device, rows * K)
-        y = torch.empty(x16.shape[0], N, dtype=self.out_dtype, device=x16.device)
         lut16 = self._lut_for()
-        fmt = self.fmt
         qw = _ext._aligned_contig(self.qweight, 16)
         wsc = _ext._aligned_contig(self.weight_scale, 0)
-        for n0 in range(0, N, rows):
-            n1 = min(N, n0 + rows)
-            w16 = ws[: (n1 - n0) * K].view(n1 - n0, K)
-            _ext.dequant_into(w16, qw[n0:n1], lut16, wsc[n0:n1],
-                              self.group_size, fmt)
-            # FP16 inputs, FP32 accumulate, FP32 output: same numerics as the fused kernel.
-            # (Plain fp16 torch.mm allows fp16 reduced-precision accumulation by default.)
-            acc = torch.mm(x16, w16.t(), out_dtype=torch.float32)
-            _ext.epilogue_into(y, acc, xs, self.bias_f32, n0)
-        return y
+
+        def dequant_into(w16, n0, n1):
+            if n0 == 0 and n1 == self.out_features:
+                _ext.dequant_into(w16, qw, lut16, wsc, self.group_size, self.fmt)
+            else:
+                _ext.dequant_into(w16, qw[n0:n1], lut16, wsc[n0:n1],
+                                  self.group_size, self.fmt)
+
+        return chunked_linear(x16, xs, self.out_features, self.bias_f32,
+                              self.out_dtype, self.workspace_mb, dequant_into)
 
     def _gemv_launch(self, x_dtype):
         """Prepared GEMV launch for this layer, or None when the fast path does not apply.
@@ -278,7 +284,7 @@ class FP8Linear(nn.Module):
         # calls (failures are structural) rather than every token.
         if self.nan_check and self._nan_checks < 3:
             self._nan_checks += 1
-            if not torch.isfinite(y).all() and torch.isfinite(x2).all():
+            if not _all_finite(y) and _all_finite(x2):
                 self._back_off(f"non-finite output for input shape {tuple(x2.shape)}")
                 return self.forward(x)
         return y if x.dim() == 2 else y.reshape(*shape[:-1], self.out_features)
