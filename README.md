@@ -79,6 +79,41 @@ python -I tests/test_tfp8.py      # 融合内核、分块显存和异常回退�
 
 检查 `python -m tfp8` 输出的 `gpu` 和 `backend`。在多卡机器上，可在启动 Python 或 GUI 前用 PowerShell 设置 `$env:CUDA_VISIBLE_DEVICES="1"` 选择第二张物理卡。也可以在 Python 中把模型和输入都放到同一个 `cuda:i`。要在 RTX 卡上单独验证兼容路径，在启动前设置 `$env:TFP8_FORCE_TORCH="1"`，用 `Remove-Item Env:TFP8_FORCE_TORCH` 取消。
 
+### 使用大模型 / AI 编程助手一键安装（复制以下提示词）
+
+将下面这段提示词直接发送给支持终端执行的 AI 编程助手，即可根据你的系统与显卡型号自动完成克隆、依赖配置与全套回归验收：
+
+````text
+请帮我在当前机器上安装、配置并验证 GitHub 项目：
+https://github.com/Pinkyswear-heart/FP8-compatibility-layer
+
+请严格按以下步骤执行，遇到报错时自动排查修复，不要跳过验证步骤：
+
+1. 探测硬件与环境
+   - 检查操作系统、git、Python 版本（需 3.10+）以及 `nvidia-smi` 输出的显卡型号、显存与驱动版本。
+   - 检查当前是否已有可用的 CUDA 版 PyTorch（以及 `torch.cuda.is_available()`、`hasattr(torch, "float8_e4m3fn")`）。
+
+2. 克隆仓库与准备虚拟环境
+   - 若当前目录尚不是该仓库，则执行 `git clone https://github.com/Pinkyswear-heart/FP8-compatibility-layer.git` 并进入目录。
+   - 优先使用独立虚拟环境（如 `.venv`），避免污染系统全局 Python（若我已处于指定 conda/venv 且已有合适 CUDA PyTorch，则直接复用）。
+
+3. 按显卡架构安装 PyTorch 与依赖（注意不要被 CPU 版 torch 覆盖）
+   - 若为 GTX 10 系列（Pascal，sm_61）：必须安装支持 Pascal 的 CUDA 12.6 版 PyTorch（如 `python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126`），严禁安装 CUDA 13.x 构建（已移除 Pascal 支持）。
+   - 若为 GTX 16 / RTX 20 / RTX 30 / RTX 40+：已有支持 `torch.float8_e4m3fn` 的 CUDA 版 PyTorch 则保留，否则按驱动兼容性安装 CUDA 版 PyTorch。
+   - 安装项目依赖 `numpy pillow psutil`（切勿让 `pip install -r requirements.txt` 将 CUDA 版 torch 降级或覆盖为 CPU 版）。
+   - 可选依赖（按我补充的需求决定，默认先装核心依赖；如需图形控制台则额外安装 `PySide6`，如需 Diffusers 预训练画图则额外安装 `diffusers transformers safetensors accelerate`）。
+
+4. 运行环境自检与回归门禁（全部在仓库根目录执行）
+   - `python -m tfp8`（确认识别到的 `gpu` 与 `backend`：RTX 20/30+ 应为 `NVRTC`，GTX 10/16 应自动走 PyTorch 便携兼容路径）
+   - `python -I tests/test_gpu_compat.py`
+   - `python -I tests/test_tfp8.py`
+   - 若为 RTX 20/30+ 且 `NVRTC` 后端可用，继续运行 `python -I tests/test_fp4.py` 与 `python -I tests/test_compute.py`
+
+5. 输出安装验收报告
+   - 汇总本机显卡、Python / PyTorch / CUDA 版本、生效后端（NVRTC 融合核或 PyTorch 分块兼容路径）及每项测试结果。
+   - 给出我本机可直接运行的下一步命令（FP8/4-bit 算力测试、LLM/DiT 示例、图形控制台 `python -I gui_switcher.py`），以及把 `FP8Linear` / `precision_runtime` 接入我自己 PyTorch 模型的最小示例。
+````
+
 ### 在自己的模型上使用
 
 ```python
