@@ -84,7 +84,7 @@ python -I tests/test_tfp8.py      # 融合内核、分块显存和异常回退�
 
 ### 使用大模型 / AI 编程助手一键安装（复制以下提示词）
 
-将下面这段提示词直接发送给支持终端执行的 AI 编程助手，即可根据你的系统与显卡型号自动完成克隆、依赖配置与全套回归验收：
+将下面这段提示词直接发送给支持终端执行的 AI 编程助手，即可根据你的系统、显卡型号与使用场景（低显存推理 / AI 画图 / LLM QLoRA 微调）自动完成克隆、依赖配置与全套回归验收：
 
 ````text
 请帮我在当前机器上安装、配置并验证 GitHub 项目：
@@ -96,25 +96,33 @@ https://github.com/Pinkyswear-heart/FP8-compatibility-layer
    - 检查操作系统、git、Python 版本（需 3.10+）以及 `nvidia-smi` 输出的显卡型号、显存与驱动版本。
    - 检查当前是否已有可用的 CUDA 版 PyTorch（以及 `torch.cuda.is_available()`、`hasattr(torch, "float8_e4m3fn")`）。
 
-2. 克隆仓库与准备虚拟环境
-   - 若当前目录尚不是该仓库，则执行 `git clone https://github.com/Pinkyswear-heart/FP8-compatibility-layer.git` 并进入目录。
+2. 克隆或更新仓库与准备虚拟环境
+   - 若当前目录尚不是该仓库，则执行 `git clone https://github.com/Pinkyswear-heart/FP8-compatibility-layer.git` 并进入目录；若已在仓库内且工作区干净，先拉取最新 `main` 分支。
    - 优先使用独立虚拟环境（如 `.venv`），避免污染系统全局 Python（若我已处于指定 conda/venv 且已有合适 CUDA PyTorch，则直接复用）。
 
-3. 按显卡架构安装 PyTorch 与依赖（注意不要被 CPU 版 torch 覆盖）
+3. 按显卡架构与用途安装 PyTorch 与依赖（注意不要被 CPU 版 torch 覆盖）
    - 若为 GTX 10 系列（Pascal，sm_61）：必须安装支持 Pascal 的 CUDA 12.6 版 PyTorch（如 `python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126`），严禁安装 CUDA 13.x 构建（已移除 Pascal 支持）。
    - 若为 GTX 16 / RTX 20 / RTX 30 / RTX 40+：已有支持 `torch.float8_e4m3fn` 的 CUDA 版 PyTorch 则保留，否则按驱动兼容性安装 CUDA 版 PyTorch。
-   - 安装项目依赖 `numpy pillow psutil`（切勿让 `pip install -r requirements.txt` 将 CUDA 版 torch 降级或覆盖为 CPU 版）。
-   - 可选依赖（按我补充的需求决定，默认先装核心依赖；如需图形控制台则额外安装 `PySide6`，如需 Diffusers 预训练画图则额外安装 `diffusers transformers safetensors accelerate`）。
+   - 安装项目核心依赖 `numpy pillow psutil`（切勿让 `pip install -r requirements.txt` 将 CUDA 版 torch 降级或覆盖为 CPU 版）。
+   - 可选依赖（按我补充的用途按需安装，默认先装核心依赖）：
+     - 图形化控制台：`PySide6`
+     - Diffusers 预训练 AI 画图：`diffusers transformers safetensors accelerate`
+     - 加载 Hugging Face LLM 做低显存推理或 QLoRA 微调：`transformers accelerate`（本项目冻结量化底座 `FP8Linear` / `NVFP4Linear` / `W4A16Linear` 已原生内置有界显存 `dX` 反传，无需额外安装或编译 `bitsandbytes`）。
 
-4. 运行环境自检与回归门禁（全部在仓库根目录执行）
+4. 运行环境自检与全套回归门禁（全部在仓库根目录执行，确认退出码均为 0）
    - `python -m tfp8`（确认识别到的 `gpu` 与 `backend`：RTX 20/30+ 应为 `NVRTC`，GTX 10/16 应自动走 PyTorch 便携兼容路径）
-   - `python -I tests/test_gpu_compat.py`
-   - `python -I tests/test_tfp8.py`
-   - 若为 RTX 20/30+ 且 `NVRTC` 后端可用，继续运行 `python -I tests/test_fp4.py` 与 `python -I tests/test_compute.py`
+   - `python -I tests/test_gpu_compat.py`（验证便携路径前向与 `dX` 反向传播）
+   - `python -I tests/test_tfp8.py`（验证 FP8 融合核、有界分块、NaN 回退及冻结底座 QLoRA `dX` 反传收敛）
+   - 若为 RTX 20/30+ 且 `NVRTC` 后端可用，继续运行：
+     - `python -I tests/test_fp4.py`（验证 5 种 4-bit 格式、极小 `s_global` 防下溢与 NVFP4/MXFP4 QLoRA `dX` 反传）
+     - `python -I tests/test_compute.py`（验证 FP8 模拟训练与 CUDA Graph 回放）
 
-5. 输出安装验收报告
-   - 汇总本机显卡、Python / PyTorch / CUDA 版本、生效后端（NVRTC 融合核或 PyTorch 分块兼容路径）及每项测试结果。
-   - 给出我本机可直接运行的下一步命令（FP8/4-bit 算力测试、LLM/DiT 示例、图形控制台 `python -I gui_switcher.py`），以及把 `FP8Linear` / `precision_runtime` 接入我自己 PyTorch 模型的最小示例。
+5. 输出安装验收报告与场景化最小示例
+   - 汇总本机显卡、显存、Python / PyTorch / CUDA 版本、生效后端（NVRTC 融合核或 PyTorch 分块兼容路径）以及每项测试结果（明确标出推理路径与 QLoRA `dX` 反传是否均通过）。
+   - 给出我本机可直接运行的下一步命令（FP8/4-bit 算力基准、LLM/DiT/NVFP4 示例、图形控制台 `python -I gui_switcher.py`）。
+   - 按我的需求给出最小接入代码：
+     - 低显存推理：用 `tfp8.prepare_model` / `FP8Linear` / `NVFP4Linear` / `W4A16Linear` 替换线性层。
+     - LLM 微调：用冻结的 `FP8Linear` / `NVFP4Linear` / `W4A16Linear` 外挂 **FP32 可训练 LoRA 旁路**做 QLoRA（提示保持 LoRA 参数为 FP32 以免 `AdamW` `eps=1e-8` 下溢，并可配合 `gradient_checkpointing` 与 `torch.amp.autocast`；若需全参 FP8 伪量化模拟训练则改用 `train/fp8_sim.py`）。
 ````
 
 ### 在自己的模型上使用
