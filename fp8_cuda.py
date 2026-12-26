@@ -184,8 +184,21 @@ def fp8_linear(x, w, bias, act_fmt=None):
     if M == 0 or w.N == 0:
         return torch.empty(M, w.N, dtype=torch.float32, device=x.device)
     dev = x.get_device()
-    mod = _init(dev)
+    from tfp8 import _ext
     aq, sa = quantize_k(x, act_fmt, w.ue8m0)
+    if not _ext.fused_candidate(dev):
+        from tfp8._chunked import portable_linear
+
+        def unpack(codes, scales, fmt):
+            values = lut(fmt, x.device)[codes.long()].float()
+            scales = torch.exp2(scales.float() - 127) if w.ue8m0 else scales.float()
+            return (values.reshape(*scales.shape, BLOCK) * scales.unsqueeze(-1)).flatten(1)
+
+        def decode(j, end):
+            return unpack(w.q[:, j:end].t(), w.s[:, j:end].t(), w.fmt)
+
+        return portable_linear(unpack(aq, sa, act_fmt), w.N, bias, torch.float32, 32, decode)
+    mod = _init(dev)
     aq, sa = aq.contiguous(), sa.contiguous()
     la, lb = lut(act_fmt, x.device), lut(w.fmt, x.device)
     out = torch.empty(M, w.N, dtype=torch.float32, device=x.device)

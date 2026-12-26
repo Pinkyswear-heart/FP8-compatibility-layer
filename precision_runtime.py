@@ -33,7 +33,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.cuda._utils import _get_gpu_runtime_library
 
 import tfp8
 from tfp8 import _ext
@@ -94,11 +93,11 @@ W4_GROUP_CATALOG = [
 ]
 
 NATIVE_FORMAT_CATALOG = [
-    ("fp16",  "FP16 · IEEE Half (1s5e10m, Turing Tensor Core 原生最快)"),
+    ("fp16",  "FP16 · IEEE Half (1s5e10m, 半精度)"),
     ("bf16",  "BF16 · Brain Float16 (1s8e7m, LLM/DiT 现代默认大动态范围)"),
-    ("tbf16", "TBF16 · Turing 缩放 FP16 (BF16 动态范围 + Turing TC 4× 加速)"),
+    ("tbf16", "TBF16 · 逐行缩放 FP16 (扩展动态范围)"),
     ("fp32",  "FP32 · IEEE Single (1s8e23m, 全精度无损参考基准)"),
-    ("tf32",  "TF32 · TensorFloat-32 策略 (Ampere+ 加速 / Turing 自动兼容 FP32)"),
+    ("tf32",  "TF32 · TensorFloat-32 策略 (Ampere+ 加速 / 早期架构使用 FP32)"),
 ]
 
 
@@ -171,7 +170,11 @@ class NativePrecisionLinear(nn.Module):
             y = F.linear(x if x.dtype == torch.float16 else x.half(), self.weight, self.bias_buf)
             return y if y.dtype == in_dt else y.to(in_dt)
         if self.fmt == "bf16":
-            y = F.linear(x.bfloat16(), self.weight, self.bias_buf)
+            if x.is_cuda and torch.cuda.get_device_capability(x.device) < (7, 5):
+                bias = None if self.bias_buf is None else self.bias_buf.float()
+                y = F.linear(x.bfloat16().float(), self.weight.float(), bias).bfloat16()
+            else:
+                y = F.linear(x.bfloat16(), self.weight, self.bias_buf)
             return y if y.dtype == in_dt else y.to(in_dt)
         if self.fmt in ("fp32", "tf32"):
             prev = torch.backends.cuda.matmul.allow_tf32
@@ -184,11 +187,12 @@ class NativePrecisionLinear(nn.Module):
         # tbf16: exact power-of-two activation scaling + FP16 TC (FP32 accum) + fused scale/bias
         shape = x.shape
         x2 = x.reshape(-1, shape[-1]).contiguous()
-        if x2.dtype == torch.float16:
-            x16, xs = x2, None
-        else:
+        if x.is_cuda and _ext.available(x.get_device()):
             x16, xs = _ext._prepare_for_gemm(x2)
-        acc = torch.mm(x16, self.w16.t(), out_dtype=torch.float32)
+            acc = torch.mm(x16, self.w16.t(), out_dtype=torch.float32)
+        else:
+            x16, xs = tfp8.quantize.activation_to_fp16(x2)
+            acc = torch.mm(x16.float(), self.w16.float().t())
         acc.mul_(self.ws[None, :])
         if xs is not None:
             acc.mul_(xs[:, None])
@@ -261,7 +265,7 @@ class PrecisionConfig:
     # 4-bit settings (5 ML formats: nvfp4, mxfp4, nf4, int4_sym, int4_asym)
     w4_fmt: str = "nvfp4"
     w4_group_size: int | None = None       # None (auto std) | 32 | 64 | 128
-    nvfp4_large_m: int = 257               # chunked crossover M for nvfp4
+    nvfp4_large_m: int = 513               # chunked crossover M for nvfp4
     nvfp4_workspace_mb: int = 32
     nvfp4_adaln_mode: str = "fp8"          # "fp8" | "nvfp4" | "fp16" for image adaLN/mod layers
     # Native high-precision settings (5 ML formats: fp16, bf16, tbf16, fp32, tf32)
@@ -369,10 +373,11 @@ def get_gpu_info() -> dict:
             "torch_alloc_mb": 0.0,
             "nvfp4_compiled": False,
         }
-    props = torch.cuda.get_device_properties(0)
-    free_b, total_b = torch.cuda.mem_get_info(0)
+    dev = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(dev)
+    free_b, total_b = torch.cuda.mem_get_info(dev)
     used_b = total_b - free_b
-    major, minor = torch.cuda.get_device_capability(0)
+    major, minor = torch.cuda.get_device_capability(dev)
     return {
         "available": True,
         "name": props.name,
@@ -381,8 +386,10 @@ def get_gpu_info() -> dict:
         "total_gb": total_b / (1024 ** 3),
         "used_gb": used_b / (1024 ** 3),
         "free_gb": free_b / (1024 ** 3),
-        "torch_alloc_mb": torch.cuda.memory_allocated(0) / (1024 ** 2),
-        "nvfp4_compiled": nvfp4_demo._MOD is not None,
+        "torch_alloc_mb": torch.cuda.memory_allocated(dev) / (1024 ** 2),
+        "nvfp4_compiled": dev in nvfp4_demo._load_kernels.modules,
+        "portable": (not _ext.fused_candidate(dev) or _ext.last_error(dev) is not None
+                     or nvfp4_demo._load_kernels.functions.get(dev) == {}),
     }
 
 
@@ -396,26 +403,19 @@ def recommend_precision(preset_key: str, total_vram_gb: float | None = None) -> 
     fits_fp8 = info["fp8_gb"] + margin <= vram
     fits_nvfp4 = info["nvfp4_gb"] + margin <= vram
 
-    if not fits_fp8 and fits_nvfp4:
+    if not fits_nvfp4:
+        rec = "nvfp4"
+        reason = (f"即使使用 4-bit 权重，预计也需要约 {info['nvfp4_gb']:.1f} GB 加运行空间。"
+                  "建议选择更小的模型或使用 CPU Offload。")
+    elif not fits_fp8:
         rec = "nvfp4"
         reason = f"当前显存 {vram:.1f} GiB 装不下 FP8 (~{info['fp8_gb']:.1f} GB)，必须切换 NVFP4 (~{info['nvfp4_gb']:.1f} GB) 才能免 Offload 运行。"
-    elif info["category"] == "image":
-        if fits_fp8 and info["fp8_gb"] <= vram * 0.78:
-            rec = "fp8"
-            reason = f"画图场景显存够用，优先 FP8（画质 ~51 dB 肉眼无损，耗时与 NVFP4 几乎持平）。"
-        elif fits_nvfp4:
-            rec = "nvfp4"
-            reason = f"FP8 显存较紧 (~{info['fp8_gb']:.1f}/{vram:.1f} GB)，推荐 NVFP4（并可把 adaLN 留在 FP8 保画质）留足 VAE/T5 显存。"
-        else:
-            rec = "nvfp4"
-            reason = "超出单卡显存，仅 NVFP4 压缩率最高，可尽量减少 CPU Offload。"
+    elif info["category"] == "image" and info["fp8_gb"] > vram * 0.78:
+        rec = "nvfp4"
+        reason = f"FP8 预计占用 {info['fp8_gb']:.1f} GB，建议选择 NVFP4，为 VAE 和文本编码器预留显存。"
     else:
-        if fits_fp8:
-            rec = "fp8"
-            reason = f"FP8 显存可容纳 (~{info['fp8_gb']:.1f} GB) 且精度极高 (31.5 dB)；若追求更快单并发 tok/s 或长上下文，也可切 NVFP4 (~{info['nvfp4_gb']:.1f} GB)。"
-        else:
-            rec = "nvfp4"
-            reason = f"FP8 将爆显存，推荐 NVFP4 (~{info['nvfp4_gb']:.1f} GB)。"
+        rec = "fp8"
+        reason = f"显存足以容纳 FP8 权重（约 {info['fp8_gb']:.1f} GB）。如需进一步节省显存，可选 NVFP4。"
 
     return {
         "preset": info,
@@ -456,8 +456,8 @@ def convert_linear(lin: nn.Linear, cfg: PrecisionConfig | None = None, name: str
 
     if mode == "nvfp4":
         g_req = cfg.effective_w4_group()
-        if lin.in_features % g_req != 0:
-            if lin.in_features % 16 == 0:
+        if lin.in_features % g_req != 0 or (cfg.w4_fmt == "nvfp4" and lin.in_features % 32):
+            if lin.in_features % 32 == 0:
                 return NVFP4Linear.from_linear(lin, large_m=cfg.nvfp4_large_m, workspace_mb=cfg.nvfp4_workspace_mb)
             return lin.to(dtype=torch.float16)
         if cfg.w4_fmt == "nvfp4":
@@ -805,6 +805,8 @@ def run_llm_benchmark(
     rec = recommend_precision(model_key, gpu["total_gb"])
     mode = cfg.mode
 
+    if mode == "nvfp4" and not rec["fits_nvfp4"] and progress_cb:
+        progress_cb(rec["reason"])
     if mode == "fp16" and not rec["fits_fp16"]:
         raise RuntimeError(
             f"当前显存 {gpu['total_gb']:.1f} GiB 无法容纳 FP16 模式的 {rec['preset']['title']} "
@@ -992,6 +994,10 @@ def run_flux_benchmark(
 ) -> dict:
     """Run exact 11.83B FLUX.1-dev DiT (19D+38S) benchmark with active precision."""
     gpu = get_gpu_info()
+    if cfg.mode == "nvfp4" and progress_cb:
+        rec = recommend_precision("flux_12b", gpu["total_gb"])
+        if not rec["fits_nvfp4"]:
+            progress_cb(rec["reason"])
     if cfg.mode != "nvfp4" and gpu["total_gb"] < 12.5:
         raise RuntimeError(
             f"FLUX.1-dev (11.83B) 在 {cfg.mode.upper()} 模式下需 ~{22.8 if cfg.mode=='fp16' else 11.6:.1f} GB 显存，"
@@ -1076,36 +1082,50 @@ def run_kernel_audit(progress_cb: Callable[[str], None] | None = None) -> dict:
         if progress_cb:
             progress_cb(msg)
 
-    log("[1/5] 加载并审计全部 27 个 4-bit NVRTC sm_75 核函数 (7 NVFP4 + 20 MXFP4/NF4/INT4)...")
+    info = get_gpu_info()
+    log(f"[1/5] {info['name']} ({info['arch']}) 检查 4-bit 后端")
     funcs = nvfp4_demo._load_kernels()
-    lib = _get_gpu_runtime_library()
-    cuFuncGetAttribute = lib.cuFuncGetAttribute
-    cuFuncGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p]
-    cuFuncGetAttribute.restype = ctypes.c_int
-
     kernels = []
-    all_zero_spill = True
-    for name in nvfp4_demo._KERNEL_NAMES:
-        fn = funcs[name]
-        vals = []
-        for attr in (4, 3, 1):
-            v = ctypes.c_int()
-            assert cuFuncGetAttribute(ctypes.byref(v), attr, fn) == 0
-            vals.append(v.value)
-        if vals[1] != 0:
-            all_zero_spill = False
-        kernels.append({"name": name, "regs": vals[0], "local_b": vals[1], "smem_b": vals[2]})
-    for k in w4f.audit_w4_kernels():
-        if k["local_b"] != 0:
-            all_zero_spill = False
-        kernels.append(k)
-    log(f"  -> 全部 {len(kernels)} 个 4-bit 核函数审计完成：{'全部 0 字节溢出 (PASS)' if all_zero_spill else '发现溢出 (FAIL)'}")
+    if funcs and w4f.load_w4_kernels():
+        from torch.cuda._utils import _get_gpu_runtime_library
+        lib = _get_gpu_runtime_library()
+        cuFuncGetAttribute = lib.cuFuncGetAttribute
+        cuFuncGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p]
+        cuFuncGetAttribute.restype = ctypes.c_int
 
-    log("[2/5] 验证 NVFP4 全部 16 个 E2M1 码点 (含 ±0) + GPU 融合量化器按位一致...")
-    out16 = torch.empty(16, dtype=torch.float16, device="cuda")
-    nvfp4_demo._launch_fp4("nvfp4_test_dec16", (1, 1, 1), (32, 1, 1), [out16], ("t",))
-    got = out16.float().cpu()
-    dec16_ok = bool(torch.equal(got, E2M1_LUT) and torch.equal(torch.signbit(got), torch.signbit(E2M1_LUT)))
+        all_zero_spill = True
+        for name in nvfp4_demo._KERNEL_NAMES:
+            fn = funcs[name]
+            vals = []
+            for attr in (4, 3, 1):
+                v = ctypes.c_int()
+                assert cuFuncGetAttribute(ctypes.byref(v), attr, fn) == 0
+                vals.append(v.value)
+            if vals[1] != 0:
+                all_zero_spill = False
+            kernels.append({"name": name, "regs": vals[0], "local_b": vals[1], "smem_b": vals[2]})
+        for k in w4f.audit_w4_kernels():
+            if k["local_b"] != 0:
+                all_zero_spill = False
+            kernels.append(k)
+        log(f"  -> 全部 {len(kernels)} 个 4-bit 核函数审计完成：{'全部 0 字节溢出 (PASS)' if all_zero_spill else '发现溢出 (FAIL)'}")
+
+        log("[2/5] 验证 NVFP4 全部 16 个 E2M1 码点 (含 ±0) + GPU 融合量化器按位一致...")
+        out16 = torch.empty(16, dtype=torch.float16, device="cuda")
+        nvfp4_demo._launch_fp4("nvfp4_test_dec16", (1, 1, 1), (32, 1, 1), [out16], ("t",))
+        got = out16.float().cpu()
+        dec16_ok = bool(torch.equal(got, E2M1_LUT) and torch.equal(torch.signbit(got), torch.signbit(E2M1_LUT)))
+    else:
+        all_zero_spill = None
+        log("PyTorch 兼容路径，跳过 CUDA 寄存器审计。")
+        log("[2/5] 验证 NVFP4 解码和量化")
+        codes = torch.arange(16, dtype=torch.uint8, device="cuda")
+        packed = codes[::2] | (codes[1::2] << 4)
+        layer = NVFP4Linear(32, 1, device="cuda")
+        layer.qweight.copy_(packed.repeat(2))
+        layer.block_scale.fill_(0x38)
+        got = layer._decode(0, 1).flatten()[:16].cpu()
+        dec16_ok = torch.equal(got, E2M1_LUT) and torch.equal(torch.signbit(got), torch.signbit(E2M1_LUT))
     torch.manual_seed(0)
     w = torch.randn(128, 512, device="cuda", dtype=torch.float16) * 1.7
     w[0, 5] = 42.0
@@ -1135,7 +1155,7 @@ def run_kernel_audit(progress_cb: Callable[[str], None] | None = None) -> dict:
                 if ((y - ref).abs() > tol).any().item():
                     fp4_acc_ok = False
                     log(f"  !! 4-bit {w4_name} (G={gs}) M={M} mismatch")
-    log(f"  -> 全部 5 种 4-bit 格式全路径 (GEMV/TC/Chunked)：{'PASS' if fp4_acc_ok else 'FAIL'}")
+    log(f"  -> 全部 5 种 4-bit 格式数值检查：{'PASS' if fp4_acc_ok else 'FAIL'}")
 
     log("[4/5] 验证 TFP8 全部 7 种常用 ML FP8 格式 + MXFP8 (G=32) 核函数精度门控...")
     fp8_ok = True
@@ -1197,7 +1217,7 @@ def run_kernel_audit(progress_cb: Callable[[str], None] | None = None) -> dict:
         "fp4_acc_ok": fp4_acc_ok,
         "fp8_ok": fp8_ok,
         "native_ok": native_ok,
-        "all_passed": all_zero_spill and dec16_ok and quant_ok and fp4_acc_ok and fp8_ok and native_ok,
+        "all_passed": all_zero_spill is not False and dec16_ok and quant_ok and fp4_acc_ok and fp8_ok and native_ok,
         "logs": logs,
     }
 

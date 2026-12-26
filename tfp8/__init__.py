@@ -1,7 +1,7 @@
-"""TFP8: Turing FP8-compatible runtime (W8A16 demo).
+"""TFP8: NVIDIA FP8-compatible runtime (W8A16 demo).
 
-FP8 weights are stored as uint8 codes + f32 scales, decoded to FP16 inside the tile and run on
-FP16 tensor cores with FP32 accumulation. It saves memory and bandwidth; it does not fake
+FP8 weights are stored as uint8 codes + f32 scales. Fused kernels decode to FP16,
+while the portable PyTorch backend decodes tiles to FP32. It saves memory and bandwidth; it does not fake
 native FP8 throughput.
 """
 __version__ = "0.1.0"

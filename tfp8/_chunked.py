@@ -1,7 +1,96 @@
 """Bounded FP16 dequantization + FP32 cuBLAS accumulation for weight-only inference."""
+from functools import lru_cache
+
 import torch
 
 from . import _ext
+
+
+@lru_cache(None)
+def codebook(table, device):
+    """Cache the small device copy before CUDA Graph capture."""
+    return table.to(device)
+
+
+def _balanced_width(n, capacity):
+    """Balance aligned projection tiles without increasing the GEMM count."""
+    tiles = (n + capacity - 1) // capacity
+    return ((n + 128 * tiles - 1) // (128 * tiles)) * 128
+
+
+@lru_cache(128)
+def _panel_widths(m, n, k, capacity, fp8, sms):
+    """Choose two disjoint buffers for Turing's transposed GEMM path."""
+    # A wide FFN cycles through the two panels multiple times. Estimate
+    # waves for one full workspace, not for the entire output width.
+    wide = (sms == 68 and 8192 <= n <= 16384 and (n % 1024 == 0 or n == 11008)
+            and m < 4096)
+    if fp8 and m == 1536 and k == capacity == 4096 and sms == 68 and (n == 4096 or wide):
+        return 1280, 2816
+    if fp8 and m >= 2048 and m % 512 == 0:
+        if k == capacity == 4096 and (n == 4096 or wide):
+            # Estimate partial waves with 128x256 output tiles. Prefer the
+            # short first decode on ties, except for the smallest inputs.
+            wave = 128 * 256 * sms
+            def waves(width):
+                return ((m * width + wave - 1) // wave
+                        + (m * (capacity - width) + wave - 1) // wave)
+            choices = (2048, 1536, 1024) if m <= 3072 else (1536, 1024, 2048)
+            first = min(choices, key=waves)
+            return first, capacity - first
+        if m == 4096:
+            if k == 4096 and n == capacity == 3072:
+                return 1536, 1536
+            if k == 4096 and n in (5120, 6144, 7168) and capacity >= 3584:
+                return 1536, 2048
+            if n == 4096:
+                if k in (2048, 3072) and capacity >= 4096:
+                    return 1536, 2560
+                if k == 5120 and capacity >= 3072:
+                    return 1536, 1536
+                if k in (6144, 8192) and capacity >= 2048:
+                    return 1024, 1024
+    if (k == capacity == 4096 and m >= 2048 and m % 1024 == 0
+            and (n == 4096 or (m >= 4096 and n >= 8192))):
+        return (2048, 2048) if m < 4096 else (1536, 2560)
+    return None
+
+
+def _overlap_projection(handle, lane, x, weights, y, decode, alpha, cut):
+    """Alternate two weight panels, decoding one while multiplying the other."""
+    main = torch.cuda.current_stream(x.device)
+    side, ready, done = lane
+    n, k = y.size(1), x.size(1)
+    blocks = (weights[:cut], weights[cut:])
+    current = blocks[0].view(k, cut)
+    decode(current, 0, cut, transpose=True)
+    start, index = 0, 0
+    while True:
+        end = start + current.size(1)
+        if end == n:
+            return handle.try_mm(x, current, y[:, start:], transposed=True, alpha=alpha)
+        index ^= 1
+        block = blocks[index]
+        remaining = n - end
+        # Leave enough work for the last GEMM. A 128-column tail can
+        # trigger a different reduction order and wastes most of a wave.
+        if 0 < remaining - block.size(0) < 1024:
+            remaining = max(1024, remaining - 1024)
+        block = block[:remaining]
+        following = block.view(k, block.size(0))
+        # This event also waits for the last GEMM using the recycled panel.
+        ready.record(main)
+        side.wait_event(ready)
+        try:
+            with torch.cuda.stream(side):
+                decode(following, end, end + following.size(1), transpose=True)
+            if not handle.try_mm(x, current, y[:, start:end], transposed=True, alpha=alpha):
+                return False
+        finally:
+            # Join even when cuBLAS rejects the panel or the decoder raises.
+            done.record(side)
+            main.wait_event(done)
+        current, start = following, end
 
 
 def _tile_shape(M, N, K, workspace_mb):
@@ -32,24 +121,72 @@ def _tile_shape(M, N, K, workspace_mb):
 
 
 @torch.no_grad()
-def chunked_linear(x16, xs, N, bias, out_dtype, workspace_mb, dequant_into):
+def chunked_linear(x16, xs, N, bias, out_dtype, workspace_mb, dequant_into, *,
+                   direct_blas=False, can_transpose=False, alpha=1.0, fp8_panels=False):
     """Decode each weight slice once, then write the scaled, biased tiles directly to y."""
     M, K = x16.shape
     y = torch.empty(M, N, dtype=out_dtype, device=x16.device)
     if not M or not N:
         return y
+    alpha = float(alpha)
+    unit_alpha = (alpha == 1.0)
     # With no activation scale, bias or cast, y itself is the FP32 accumulator.
     # cuBLAS accepts a column slice with the original leading dimension.
-    if xs is None and bias is None and out_dtype == torch.float32:
+    # For FP16 output, respect the process's precision policy. Never enable
+    # reduced-precision split-K or change global cuBLAS flags inside a layer.
+    direct_half = (unit_alpha and out_dtype == torch.float16 and M >= 512 and K <= 8192
+                   and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+                   and not getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True))
+    # Large FP8 / 4-bit projections can write directly even under PyTorch's default
+    # reduction policy. A private handle keeps the entire reduction in FP32 and
+    # applies an optional FP32 scalar alpha before converting to FP16.
+    handle = None
+    transpose = False
+    if (direct_blas and not direct_half and xs is None and bias is None
+            and out_dtype == x16.dtype == torch.float16 and min(M, N, K) >= 512 and workspace_mb
+            and x16.is_contiguous() and not x16.is_neg()
+            and not torch.are_deterministic_algorithms_enabled()):
+        from . import _blas
+        handle = _blas.current_handle(x16.get_device())
+    if xs is None and bias is None and (handle is not None or (unit_alpha and (out_dtype == torch.float32 or direct_half))):
         capacity = (workspace_mb << 20) // (2 * K) if workspace_mb else 64
         if capacity < 1:
             raise ValueError(f"workspace_mb={workspace_mb} cannot fit one weight row for K={K}")
         bn = min(N, capacity)
         if bn < N and bn >= 128:
             bn = bn // 128 * 128
+        # Avoid a short final GEMM on wide Turing FFN reductions.
+        if (handle is not None and M >= 1024 and K > 8192 and N % 1024 == 0
+                and 1024 <= bn < N and _ext._is_turing(x16.get_device())):
+            bn = bn // 1024 * 1024
+        # Both strict FP16 output paths can consume the decoder's [K,n]
+        # layout. Keep small matrices and other architectures in [n,K].
+        eligible = (can_transpose and (handle is not None or direct_half)
+                    and (M >= 2048 or (fp8_panels and M == 1536 and K == 4096 and N >= 4096))
+                    and min(N, K) >= 2048 and bn >= 1024
+                    and N % 128 == 0 and K % 64 == 0 and K <= 64 * 65535
+                    and _ext._is_turing(x16.get_device()))
+        panels = None
+        if eligible and handle is not None:
+            sms = torch.cuda.get_device_properties(x16.device).multi_processor_count
+            panels = _panel_widths(M, N, K, bn, fp8_panels, sms)
+        transpose = eligible and (M >= 4096 or panels is not None)
+        lane = handle.decode_lane() if panels else None
+        if lane is not None:
+            bn = sum(panels)
+        if transpose and lane is None and 2048 <= bn < N and K <= 8192:
+            # E.g. a 11008-wide FFN uses 3712 + 3712 + 3584 columns.
+            bn = _balanced_width(N, bn)
         weights = x16.new_empty((bn, K))
         scratch = None
+        if lane is not None and _overlap_projection(
+                handle, lane, x16, weights, y, dequant_into, alpha, panels[0]):
+            return y
+        # An unsupported panel can be retried using ordinary serial tiles.
     else:
+        if not unit_alpha:
+            xs = (torch.full((M,), alpha, device=x16.device, dtype=torch.float32)
+                  if xs is None else xs * alpha)
         bm, bn = _tile_shape(M, N, K, workspace_mb)
         # Let the CUDA allocator reuse storage on the current stream, without a
         # process-global tensor that could be overwritten by another stream.
@@ -59,11 +196,26 @@ def chunked_linear(x16, xs, N, bias, out_dtype, workspace_mb, dequant_into):
     for n0 in range(0, N, bn):
         n = min(N - n0, bn)
         w16 = weights if n == bn else weights[:n]
-        dequant_into(w16, n0, n0 + n)
-        wt = w16.t()
+        if transpose:
+            w16 = w16.view(K, n)
+            dequant_into(w16, n0, n0 + n, transpose=True)
+        else:
+            dequant_into(w16, n0, n0 + n)
         if scratch is None:
-            torch.mm(x16, wt, out_dtype=torch.float32, out=y if n == N else y[:, n0:n0 + n])
+            dst = y if n == N else y[:, n0:n0 + n]
+            if handle is not None:
+                if not handle.try_mm(x16, w16, dst, transposed=transpose, alpha=alpha):
+                    # A zero-workspace algorithm need not exist for every
+                    # strided tail. Free the tile before the ordinary retry.
+                    del dst, y, w16, weights
+                    return chunked_linear(x16, xs, N, bias, out_dtype, workspace_mb, dequant_into,
+                                          alpha=alpha)
+            elif direct_half:
+                torch.mm(x16, w16 if transpose else w16.t(), out=dst)
+            else:
+                torch.mm(x16, w16.t(), out_dtype=torch.float32, out=dst)
             continue
+        wt = w16.t()
         for m0 in range(0, M, bm):
             m = min(M - m0, bm)
             a = x16 if m == M else x16[m0:m0 + m]
@@ -72,3 +224,23 @@ def chunked_linear(x16, xs, N, bias, out_dtype, workspace_mb, dequant_into):
             scales = xs if xs is None or m == M else xs[m0:m0 + m]
             _ext.epilogue_into(y if m == M else y[m0:m0 + m], acc, scales, bias, n0)
     return y
+
+
+def portable_linear(x, n, bias, dtype, workspace_mb, decode):
+    """FP32 PyTorch fallback. Tile both axes, leaving room for unpacking temporaries."""
+    m, k = x.shape
+    out = x.new_empty((m, n), dtype=dtype)
+    if not m or not n:
+        return out
+    budget = (workspace_mb or 1) << 20
+    cols = min(n, max(1, budget // max(1, 32 * k))) if workspace_mb else min(n, 64)
+    rows = max(1, budget // (8 * (k + cols)))
+    for j in range(0, n, cols):
+        end = min(j + cols, n)
+        weight = decode(j, end).float()
+        b = None if bias is None else bias[j:end].float()
+        for i in range(0, m, rows):
+            out[i:i + rows, j:end] = torch.nn.functional.linear(
+                x[i:i + rows].float(), weight, b)
+        del weight
+    return out

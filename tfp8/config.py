@@ -17,7 +17,7 @@ class FP8Config:
     min_features: int | None = None     # None -> per-profile default (llm 1024, image 256)
     pow2_scale: bool = True
     large_m: int = 256                  # M at/above which the large-M backend is used
-    large_m_backend: str = "chunked"    # fused (WMMA kernel) | chunked (fixed-workspace dequant + cuBLAS)
+    large_m_backend: str = "auto"    # auto | fused | chunked
     workspace_mb: int = 32              # MiB for FP16 weights + FP32 accumulator. 0 selects minimal tiles.
     nan_check: bool = True              # fall back a module (and log it) on NaN/Inf output
     extra_skip: list[str] = field(default_factory=list)
@@ -37,8 +37,8 @@ class FP8Config:
             or self.weight_group <= 0
         ):
             raise ValueError(f"weight_group must be a positive int or None, got {self.weight_group!r}")
-        if self.large_m_backend not in ("fused", "chunked"):
-            raise ValueError("large_m_backend must be 'fused' or 'chunked'")
+        if self.large_m_backend not in ("auto", "fused", "chunked"):
+            raise ValueError("large_m_backend must be 'auto', 'fused' or 'chunked'")
         if self.large_m < 0:
             raise ValueError(f"large_m must be >= 0, got {self.large_m!r}")
         if self.workspace_mb < 0:

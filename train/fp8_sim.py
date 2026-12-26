@@ -11,11 +11,16 @@ residuals and the attention matmuls stay FP32 (plan step 4).
 
 Block mode scales every 32 elements along the *contraction* dim of the GEMM the operand
 feeds, so an operand used by two GEMMs (W, X, dY) is quantized twice, once per layout.
-This models numerics only; it does not save memory or time (see README).
+Per-tensor training can optionally use decoded half operands and FP32 GEMM output.
 """
 import os
 import numpy as np
 import torch
+
+try:
+    from tfp8 import _ext
+except ImportError:  # standalone use without the project package
+    _ext = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BLOCK = 32
@@ -87,14 +92,94 @@ def fake_quant(x, fmt, granularity, dim, ue8m0=False):
     return deq, q.reshape(shp).movedim(-1, dim)
 
 
+def _cast(x, fmt, granularity, dim, ue8m0, compact=False, counts=None):
+    """Internal operand only. Keep the public fake_quant function as an independent reference."""
+    block = granularity == "block"
+    if block and x.shape[dim] % BLOCK:
+        raise ValueError(f"contraction dim {x.shape[dim]} not a multiple of {BLOCK}")
+    if granularity not in ("tensor", "block", "none"):
+        raise ValueError(f"unsupported granularity {granularity!r}")
+    x = x.float()
+    xt = x.movedim(dim, -1) if block else x
+    xt = xt.contiguous().resolve_neg()
+    scale = None
+    if block:
+        scale = _scale(xt.view(-1, BLOCK).abs().amax(-1), fmt, ue8m0)
+    elif granularity == "tensor":
+        scale = _scale(torch.linalg.vector_norm(xt, ord=float("inf")), fmt, ue8m0)
+    out = torch.empty_like(xt, dtype=torch.float16 if compact else torch.float32)
+    _ext._launch("tfp8_train_cast", ((xt.numel() + 255) // 256, 1, 1), (256, 1, 1),
+                 [xt, scale, lut(fmt, xt.device), out, counts, xt.numel(), int(block),
+                  int(fmt == "e5m2"), int(compact)], kinds=_ext.K_TRAIN_CAST, dev=xt.get_device())
+    if compact:
+        return out, scale
+    # Restore the reference layout. A transposed weight can otherwise
+    # select a different cuBLAS reduction order in blockwise backward.
+    if block:
+        out = out.movedim(-1, dim)
+        if x.is_contiguous():
+            out = out.contiguous()
+    return out
+
+
+def _accelerated(x):
+    return (x.is_cuda and _ext is not None and 0 < x.numel() <= 2**31 - 1
+            and _ext.available(x.get_device()))
+
+
 class Recipe:
-    def __init__(self, name, fwd="e4m3", bwd="e5m2", granularity="tensor", ue8m0=False):
+    def __init__(self, name, fwd="e4m3", bwd="e5m2", granularity="tensor", ue8m0=False,
+                 *, tensor_core=False):
         self.name, self.fwd, self.bwd = name, fwd, bwd
         self.granularity, self.ue8m0 = granularity, ue8m0
+        if tensor_core and granularity != "tensor":
+            raise ValueError("tensor_core requires per-tensor scales")
+        self.tensor_core = tensor_core
         self.stats = {"grad_nonzero": 0, "grad_flushed": 0}
 
+    @property
+    def stats(self):
+        # Synchronize only when the caller requests a report.
+        for counts in self._pending.values():
+            nz, flushed = counts.tolist()
+            self._stats["grad_nonzero"] += nz
+            self._stats["grad_flushed"] += flushed
+            counts.zero_()  # graph replays keep the address of this accumulator
+        return self._stats
+
+    @stats.setter
+    def stats(self, value):
+        self._stats = value
+        if not hasattr(self, "_pending"):
+            self._pending = {}
+        else:
+            for counts in self._pending.values():
+                counts.zero_()
+
+    def _gradient(self, gy, compact):
+        dev = gy.device
+        if dev not in self._pending:
+            self._pending[dev] = torch.zeros(2, dtype=torch.int64, device=dev)
+        counts = self._pending[dev]
+        if compact or (not torch.is_grad_enabled() and _accelerated(gy)
+                       and getattr(self.q, "__func__", None) is Recipe.q):
+            return _cast(gy, self.bwd, self.granularity, -1, self.ue8m0, compact, counts)
+        gq = self.q(gy, self.bwd, -1)
+        nz = gy != 0
+        counts.add_(torch.stack((nz.sum(), (nz & (gq == 0)).sum())))
+        return gq
+
     def q(self, x, fmt, dim):
+        if not torch.is_grad_enabled() and _accelerated(x):
+            return _cast(x, fmt, self.granularity, dim, self.ue8m0)
         return fake_quant(x, fmt, self.granularity, dim, self.ue8m0)[0]
+
+
+def _scaled_mm(a, b, sa, sb):
+    # FP8 values are exactly representable in half. Moving tensor scales
+    # outside the reduction changes FP32 rounding, hence explicit opt-in.
+    acc = torch.mm(a, b, out_dtype=torch.float32)
+    return acc.mul_(sa * sb)
 
 
 class _FP8LinearFn(torch.autograd.Function):
@@ -102,24 +187,47 @@ class _FP8LinearFn(torch.autograd.Function):
     def forward(ctx, x, w, b, recipe):
         ctx.recipe = recipe
         ctx.has_bias = b is not None
-        ctx.save_for_backward(x, w)
-        y = recipe.q(x, recipe.fwd, -1) @ recipe.q(w, recipe.fwd, -1).t()
+        ctx.compact = (recipe.tensor_core and _accelerated(x) and _accelerated(w)
+                       and x.device == w.device and x.shape[0] * w.shape[0] <= 2**31 - 1)
+        if ctx.compact:
+            xq, sx = _cast(x, recipe.fwd, "tensor", -1, recipe.ue8m0, True)
+            wq, sw = _cast(w, recipe.fwd, "tensor", -1, recipe.ue8m0, True)
+            ctx.save_for_backward(xq, wq, sx, sw)
+            y = _scaled_mm(xq, wq.t(), sx, sw)
+        else:
+            xq = recipe.q(x, recipe.fwd, -1)
+            wq = recipe.q(w, recipe.fwd, -1)
+            # Block scales depend on the contraction axis. Only tensor and
+            # unscaled recipes can reuse both operands across the backward pass.
+            if recipe.granularity == "block":
+                ctx.save_for_backward(x, w)
+            else:
+                ctx.save_for_backward(xq, wq)
+            y = xq @ wq.t()
         return y + b if b is not None else y
 
     @staticmethod
     def backward(ctx, gy):
-        x, w = ctx.saved_tensors
         r = ctx.recipe
-        # dX: contraction over out_features
-        gq_out = r.q(gy, r.bwd, -1)
-        gx = gq_out @ r.q(w, r.fwd, 0)
-        # dW: contraction over tokens
-        gq_tok = gq_out if r.granularity != "block" else r.q(gy, r.bwd, 0)
-        gw = gq_tok.t() @ r.q(x, r.fwd, 0)
-        nz = gy != 0
-        r.stats["grad_nonzero"] += int(nz.sum())
-        r.stats["grad_flushed"] += int((nz & (gq_out == 0)).sum())
-        gb = gy.sum(0) if ctx.has_bias else None
+        need_x, need_w, need_b, _ = ctx.needs_input_grad
+        gx = gw = None
+        if ctx.compact:
+            xq, wq, sx, sw = ctx.saved_tensors
+            gq, sg = r._gradient(gy, True)
+            if need_x:
+                gx = _scaled_mm(gq, wq, sg, sw)
+            if need_w:
+                gw = _scaled_mm(gq.t(), xq, sg, sx)
+        else:
+            x, w = ctx.saved_tensors
+            block = r.granularity == "block"
+            gq = r._gradient(gy, False)
+            if need_x:
+                gx = gq @ (r.q(w, r.fwd, 0) if block else w)
+            if need_w:
+                gq_tok = r.q(gy, r.bwd, 0) if block else gq
+                gw = gq_tok.t() @ (r.q(x, r.fwd, 0) if block else x)
+        gb = gy.sum(0) if ctx.has_bias and need_b else None
         return gx, gw, gb, None
 
 

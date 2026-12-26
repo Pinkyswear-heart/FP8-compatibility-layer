@@ -130,77 +130,14 @@ def rate(stat_us, elems=None, bytes_=None):
 
 
 # --------------------------------------------------------------------------- micro kernels
-_MICRO_SRC = r"""
-#include <cuda_fp16.h>
-typedef unsigned char u8;
-typedef unsigned long long u64;
+# Compile the production decoder. A copied implementation here would
+# silently benchmark stale code whenever the CUDA algorithm changes.
+with open(_ext._SRC, encoding="utf-8") as _source:
+    _decoder, _marker, _ = _source.read().partition("// End of standalone FP8 decoder")
+if not _marker:
+    raise RuntimeError("Missing standalone decoder boundary in tfp8_kernels.cu")
 
-// ---- bit-arithmetic decode, identical to tfp8/csrc/tfp8_kernels.cu -------------------------
-__device__ __forceinline__ unsigned dec1_bits(u8 b, int fmt, const __half* lut) {
-    if (fmt == 0) {                                   // E4M3FN
-        unsigned ab = b & 0x7Fu;
-        unsigned s = ((unsigned)b & 0x80u) << 8;
-        if (ab == 0x7Fu) return 0x7E00u | s;
-        if ((ab & 0x78u) != 0u) return ((ab << 7) + 0x2000u) | s;
-        return __byte_perm(0x1E1C1800u, 0x23222120u, ab << 4) | s;
-    }
-    if (fmt == 1) return ((unsigned)b) << 8;          // E5M2
-    return __half_as_ushort(lut[b]);
-}
-
-__device__ __forceinline__ unsigned e4m3_fast_mask(unsigned w) {
-    unsigned nrm = (w & 0x78787878u) + 0x78787878u;
-    unsigned nan = (w & 0x7F7F7F7Fu) + 0x01010101u;
-    return nrm & ~nan;
-}
-
-__device__ __forceinline__ void dec4_e4m3_fast(unsigned w, unsigned out[2]) {
-    unsigned u0 = __byte_perm(w, 0u, 0x1404u);
-    unsigned u1 = __byte_perm(w, 0u, 0x3424u);
-    out[0] = (((u0 >> 1) & 0x3F803F80u) + 0x20002000u) | (u0 & 0x80008000u);
-    out[1] = (((u1 >> 1) & 0x3F803F80u) + 0x20002000u) | (u1 & 0x80008000u);
-}
-
-__device__ __forceinline__ void dec4x4(uint4 raw, int fmt, const __half* lut, unsigned out[8]) {
-    if (fmt == 0) {
-        unsigned m = e4m3_fast_mask(raw.x) & e4m3_fast_mask(raw.y)
-                   & e4m3_fast_mask(raw.z) & e4m3_fast_mask(raw.w);
-        if ((m & 0x80808080u) == 0x80808080u) {
-            dec4_e4m3_fast(raw.x, &out[0]);
-            dec4_e4m3_fast(raw.y, &out[2]);
-            dec4_e4m3_fast(raw.z, &out[4]);
-            dec4_e4m3_fast(raw.w, &out[6]);
-            return;
-        }
-        const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if ((e4m3_fast_mask(w[i]) & 0x80808080u) == 0x80808080u) {
-                dec4_e4m3_fast(w[i], &out[2 * i]);
-            } else {
-                const u8* b = reinterpret_cast<const u8*>(&w[i]);
-                out[2 * i]     = dec1_bits(b[0], 0, lut) | (dec1_bits(b[1], 0, lut) << 16);
-                out[2 * i + 1] = dec1_bits(b[2], 0, lut) | (dec1_bits(b[3], 0, lut) << 16);
-            }
-        }
-        return;
-    }
-    if (fmt == 1) {
-        out[0] = __byte_perm(raw.x, 0u, 0x1404u); out[1] = __byte_perm(raw.x, 0u, 0x3424u);
-        out[2] = __byte_perm(raw.y, 0u, 0x1404u); out[3] = __byte_perm(raw.y, 0u, 0x3424u);
-        out[4] = __byte_perm(raw.z, 0u, 0x1404u); out[5] = __byte_perm(raw.z, 0u, 0x3424u);
-        out[6] = __byte_perm(raw.w, 0u, 0x1404u); out[7] = __byte_perm(raw.w, 0u, 0x3424u);
-        return;
-    }
-    const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const u8* b = reinterpret_cast<const u8*>(&w[i]);
-        out[2 * i]     = __half_as_ushort(lut[b[0]]) | ((unsigned)__half_as_ushort(lut[b[1]]) << 16);
-        out[2 * i + 1] = __half_as_ushort(lut[b[2]]) | ((unsigned)__half_as_ushort(lut[b[3]]) << 16);
-    }
-}
-
+_MICRO_SRC = _decoder + r"""
 // ---- exact E4M3FN RNE + saturating encoder: fp16/fp32 in, 8-bit codes out ----------------
 __device__ __forceinline__ u8 enc_e4m3(float x) {
     unsigned u = __float_as_uint(x);

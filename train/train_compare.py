@@ -13,7 +13,13 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
-from fp8_sim import FP8Linear, Recipe
+if __package__:
+    from .fp8_sim import FP8Linear, Recipe
+else:
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from fp8_sim import FP8Linear, Recipe
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -87,7 +93,42 @@ RECIPES = [
 ]
 
 
-def run(name, cfg, steps, bs=64, lr=1e-3, eval_every=50):
+def _backward(model, x, y):
+    model.zero_grad(set_to_none=True)
+    logits = model(x)[:, N_DIG:]
+    loss = Fn.cross_entropy(logits.reshape(-1, VOCAB), y[:, N_DIG:].reshape(-1))
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    return loss.detach()
+
+
+def _capture_backward(model, recipe, bs):
+    # No optimizer updates or training RNG consumption during warmup. Grads
+    # allocated during capture are overwritten (not accumulated) on replay.
+    x = torch.zeros(bs, SEQ, dtype=torch.long, device=DEV)
+    y = torch.zeros_like(x)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            _backward(model, x, y)
+        if recipe:
+            recipe.stats = {"grad_nonzero": 0, "grad_flushed": 0}
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        loss = _backward(model, x, y)
+
+    def replay(inputs, targets):
+        x.copy_(inputs)
+        y.copy_(targets)
+        graph.replay()
+        return loss
+
+    return replay
+
+
+def run(name, cfg, steps, bs=64, lr=1e-3, eval_every=50, *, graph=False):
     torch.manual_seed(0)
     model = Model().to(DEV)
     recipe = Recipe(name, **cfg) if cfg else None
@@ -102,16 +143,15 @@ def run(name, cfg, steps, bs=64, lr=1e-3, eval_every=50):
     hist = {"step": [], "train_loss": [], "val_loss": [], "val_tok_acc": [], "val_seq_acc": [], "flush": []}
     run_loss, n = 0.0, 0
     torch.cuda.synchronize()
+    replay = _capture_backward(model, recipe, bs) if graph else None
+    torch.cuda.synchronize()
     t0 = time.perf_counter()
     for step in range(1, steps + 1):
         x, y = batch(bs, gtrain)
-        loss, _, _ = loss_acc(model, x, y)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        loss = replay(x, y) if graph else _backward(model, x, y)
         opt.step()
         sched.step()
-        run_loss += loss.item()
+        run_loss += loss.detach()
         n += 1
         if step % eval_every == 0 or step == steps:
             model.eval()
@@ -120,7 +160,7 @@ def run(name, cfg, steps, bs=64, lr=1e-3, eval_every=50):
             model.train()
             st = recipe.stats if recipe else {"grad_nonzero": 1, "grad_flushed": 0}
             hist["step"].append(step)
-            hist["train_loss"].append(run_loss / n)
+            hist["train_loss"].append((run_loss / n).item())
             hist["val_loss"].append(vl.item())
             hist["val_tok_acc"].append(ta.item())
             hist["val_seq_acc"].append(sa.item())
@@ -141,11 +181,18 @@ def run(name, cfg, steps, bs=64, lr=1e-3, eval_every=50):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--tensor-core", action="store_true",
+                    help="Use FP16 Tensor Cores with FP32 output for per-tensor FP8 recipes")
+    ap.add_argument("--graph", action="store_true", help="capture forward, backward and clipping")
     args = ap.parse_args()
     print(f"GPU: {torch.cuda.get_device_name()}  steps: {args.steps}")
     results = {}
     for name, cfg in RECIPES:
-        results[name] = run(name, cfg, args.steps)
+        if args.tensor_core and cfg and cfg["granularity"] == "tensor":
+            cfg = dict(cfg, tensor_core=True)
+        results[name] = run(name, cfg, args.steps, graph=args.graph)
+        results[name]["config"] = cfg
+        results[name]["graph"] = args.graph
     # Weight drift relative to the baseline run (same init, same data).
     base = results[RECIPES[0][0]]["final_weights"]
     for name, h in results.items():
@@ -153,7 +200,6 @@ def main():
         num = sum(((w[k] - base[k]) ** 2).sum() for k in base)
         den = sum((base[k] ** 2).sum() for k in base)
         h["weight_drift"] = (num / den).sqrt().item()
-        h["config"] = dict(RECIPES)[name]
     with open("results.json", "w", encoding="utf-8") as f:
         json.dump({"steps": args.steps, "gpu": torch.cuda.get_device_name(), "runs": results}, f,
                   ensure_ascii=False, indent=1)

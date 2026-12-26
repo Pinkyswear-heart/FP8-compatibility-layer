@@ -27,8 +27,24 @@ def quantize_weight(w: torch.Tensor, fmt="e4m3fn", group_size=None, pow2_scale=T
     G = K if group_size is None else group_size
     if not isinstance(G, int) or isinstance(G, bool) or G <= 0 or (K > 0 and K % G):
         raise ValueError(f"K={K} not divisible by group_size={G}")
-    if w.is_cuda and w.dtype in _ext._TAG and FORMATS.get(f.name) == f and _ext.available():
+    if w.is_cuda and w.dtype in _ext._TAG and FORMATS.get(f.name) == f and _ext.available(w.get_device()):
         return _ext.quantize_weight_cuda(w, f.name, G, pow2_scale)
+    # Limit conversion temporaries on small Pascal/GTX cards.
+    rows = max(1, (1 << 20) // max(K, 1))
+    if w.is_cuda and N > rows:
+        q = w.new_empty((N, K), dtype=torch.uint8)
+        s = w.new_empty((N, K // G), dtype=torch.float32)
+        for i in range(0, N, rows):
+            qi, si = _quantize_torch(w[i:i + rows], f, G, pow2_scale)
+            q[i:i + rows].copy_(qi)
+            s[i:i + rows].copy_(si)
+        return q, s, G
+    q, s = _quantize_torch(w, f, G, pow2_scale)
+    return q, s, G
+
+
+def _quantize_torch(w, f, G, pow2_scale):
+    N, K = w.shape
     wg = w.float().reshape(N, K // G, G)
     amax = wg.abs().amax(-1)
     s = (amax / f.max_finite).clamp_min(torch.finfo(torch.float32).tiny)
@@ -42,7 +58,7 @@ def quantize_weight(w: torch.Tensor, fmt="e4m3fn", group_size=None, pow2_scale=T
     else:
         from .formats import encode
         q = encode(q, f).reshape(N, K)
-    return q.contiguous(), s.contiguous(), G
+    return q.contiguous(), s.contiguous()
 
 
 def dequantize_weight(q: torch.Tensor, s: torch.Tensor, fmt, group_size) -> torch.Tensor:
@@ -56,7 +72,7 @@ def dequantize_weight(q: torch.Tensor, s: torch.Tensor, fmt, group_size) -> torc
             and 0 < q.numel() <= 4 * (2**31 - 1)
             and q.data_ptr() % 4 == 0 and isinstance(group_size, int)
             and group_size > 0 and group_size % 4 == 0 and K % group_size == 0
-            and s.shape == (N, K // group_size) and _ext.available()):
+            and s.shape == (N, K // group_size) and _ext.available(q.get_device())):
         return _ext.dequantize_f32_cuda(q, table, s, group_size)
     v = table[q.long()].float().reshape(N, K // group_size, group_size)
     return (v * s[..., None]).reshape(N, K)

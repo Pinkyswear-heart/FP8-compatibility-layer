@@ -1,6 +1,6 @@
 # FP8 LUT 解码 + 融合反量化 GEMM demo
 
-> **注意：只针对 NVIDIA GeForce RTX 2080 Ti，其他型号尚不明确。**
+> 性能数据来自 RTX 2080 Ti。GTX 10/16、RTX 20/30 系列的执行路径和安装方式见[项目说明](../README.md)。
 
 在 RTX 2080 Ti (sm_75，无原生 FP8) 上用 FP16 tensor core 模拟 FP8 GEMM。
 

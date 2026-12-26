@@ -13,9 +13,8 @@
 //
 // Decode: bit arithmetic, not a shared-memory LUT.
 //   e5m2  -> fp16 is __byte_perm(w, 0, 0x1404 / 0x3424) (same bias 15, exact for all 256 codes).
-//   e4m3fn-> fp16 normals: __byte_perm + shift + plain 32-bit add 0x20002000 (no cross-lane carry)
-//            + sign OR; subnormals via stackless __byte_perm over two 32-bit immediates;
-//            NaN (0x7F/0xFF) -> 0x7E00/0xFE00.
+//   e4m3fn -> packed half2 at 1/256 scale, then one exact power-of-two
+//             multiply for both normal and subnormal values. Repair NaNs separately.
 // The LUT is kept as the fallback for unknown formats and only loaded into smem when fmt == FMT_LUT.
 // Compiled at runtime with NVRTC (no host compiler needed on Windows).
 #include <cuda_fp16.h>
@@ -39,59 +38,58 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
 }
 
 // ---------------------------------------------------------------- bit-exact FP8 decode
-// Stackless subnormal table: fp16 high bytes of m * 2^-9 for m in 0..7 are
-//   {0x00, 0x18, 0x1C, 0x1E, 0x20, 0x21, 0x22, 0x23} (all low bytes are 0x00).
-// Selecting byte (m & 7) into byte 1 with byte 0 = 0 (byte 0 of lo) needs one PRMT, no stack frame.
-__device__ __forceinline__ unsigned dec1_bits(u8 b, int fmt, const __half* lut) {
-    if (fmt == FMT_E4M3FN) {
-        unsigned ab = b & 0x7Fu;
-        unsigned s = ((unsigned)b & 0x80u) << 8;
-        if (ab == 0x7Fu) return 0x7E00u | s;                                       // +-NaN
-        if ((ab & 0x78u) != 0u) return ((ab << 7) + 0x2000u) | s;                  // normal (bias 7 -> 15)
-        return __byte_perm(0x1E1C1800u, 0x23222120u, ab << 4) | s;                 // +-0 and subnormals
-    }
-    if (fmt == FMT_E5M2) return ((unsigned)b) << 8;
-    return __half_as_ushort(lut[b]);
+// E4M3FN has exponent bias 7, versus 15 for half. Aligning the exponent
+// and mantissa (including subnormals) gives value / 256 exactly. The
+// smallest nonzero intermediate is 2^-17, representable in half.
+__device__ __forceinline__ unsigned e4m3_pair_div256(unsigned bytes) {
+    return ((bytes >> 1) & 0x3f803f80u) | (bytes & 0x80008000u);
 }
 
-// Per-byte bit-7 is 1 iff the byte is a normal finite E4M3FN value (exp != 0 and (b & 0x7F) != 0x7F).
-// Proof: for e = b & 0x78 in {0x00, 0x08, ..., 0x78}, e + 0x78 has bit 7 == 1 iff e >= 0x08
-// (max 0xF0, never carries across byte boundaries). Similarly (b & 0x7F) + 1 has bit 7 == 1 iff 0x7F.
-__device__ __forceinline__ unsigned e4m3_fast_mask(unsigned w) {
-    unsigned nrm = (w & 0x78787878u) + 0x78787878u;
-    unsigned nan = (w & 0x7F7F7F7Fu) + 0x01010101u;
-    return nrm & ~nan;
+// Set bit 7 only for +/-NaN. Adding 1 to a 7-bit magnitude never carries
+// into the next byte, so all four tests are independent.
+__device__ __forceinline__ unsigned e4m3_nan_flags(unsigned w) {
+    return (w & 0x7f7f7f7fu) + 0x01010101u;
 }
 
-// Four normal finite E4M3FN bytes -> two packed fp16 pairs (8 instructions total, no cross-lane carry:
-// max (0x7E << 7) + 0x2000 = 0x5F00 < 0x8000, so plain 32-bit add matches lane-wise add).
-__device__ __forceinline__ void dec4_e4m3_fast(unsigned w, unsigned out[2]) {
-    unsigned u0 = __byte_perm(w, 0u, 0x1404u);
-    unsigned u1 = __byte_perm(w, 0u, 0x3424u);
-    out[0] = (((u0 >> 1) & 0x3F803F80u) + 0x20002000u) | (u0 & 0x80008000u);
-    out[1] = (((u1 >> 1) & 0x3F803F80u) + 0x20002000u) | (u1 & 0x80008000u);
-}
-
-// Specialized E4M3FN 16-byte decode (zero fmt branching, used by specialized GEMM kernels).
-__device__ __forceinline__ void dec4x4_e4m3(uint4 raw, unsigned out[8]) {
-    unsigned m = e4m3_fast_mask(raw.x) & e4m3_fast_mask(raw.y)
-               & e4m3_fast_mask(raw.z) & e4m3_fast_mask(raw.w);
-    if (__builtin_expect((m & 0x80808080u) == 0x80808080u, 1)) {
-        dec4_e4m3_fast(raw.x, &out[0]);
-        dec4_e4m3_fast(raw.y, &out[2]);
-        dec4_e4m3_fast(raw.z, &out[4]);
-        dec4_e4m3_fast(raw.w, &out[6]);
-        return;
-    }
+template<bool ExactScale = false>
+__device__ __forceinline__ void dec4x4_e4m3(uint4 raw, unsigned out[8], float ratio = 1.f) {
+    // The exponent rebase can absorb the existing half2 scale multiply.
+    // Keep the original FP32 rounding for ratios below half's normal range.
+    // For materialized weights the scale can be an arbitrary checkpoint
+    // float. Fold it only if the rebased multiplier is exactly representable.
+    // Both half operands then multiply exactly in FP32 before half rounding.
+    const float rebased = ratio * 256.f;
+    const bool separate_scale = ExactScale
+        ? !(fabsf(rebased) <= 65504.f && __half2float(__float2half_rn(rebased)) == rebased)
+        : !(fabsf(ratio) >= 6.103515625e-5f);
+    const __half2 scale = __float2half2_rn(separate_scale ? 256.f : rebased);
     const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
+    unsigned invalid = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        if ((e4m3_fast_mask(w[i]) & 0x80808080u) == 0x80808080u) {
-            dec4_e4m3_fast(w[i], &out[2 * i]);
-        } else {
-            const u8* b = reinterpret_cast<const u8*>(&w[i]);
-            out[2 * i]     = dec1_bits(b[0], FMT_E4M3FN, nullptr) | (dec1_bits(b[1], FMT_E4M3FN, nullptr) << 16);
-            out[2 * i + 1] = dec1_bits(b[2], FMT_E4M3FN, nullptr) | (dec1_bits(b[3], FMT_E4M3FN, nullptr) << 16);
+        invalid |= e4m3_nan_flags(w[i]);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            unsigned b = __byte_perm(w[i], 0u, j ? 0x3424u : 0x1404u);
+            unsigned h = e4m3_pair_div256(b);
+            __half2 pair = __hmul2(*reinterpret_cast<const __half2*>(&h), scale);
+            out[2*i+j] = *reinterpret_cast<unsigned*>(&pair);
+        }
+    }
+    if (__builtin_expect(separate_scale, 0)) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float2 f = __half22float2(*reinterpret_cast<const __half2*>(&out[i]));
+            __half2 pair = __floats2half2_rn(f.x * ratio, f.y * ratio);
+            out[i] = *reinterpret_cast<unsigned*>(&pair);
+        }
+    }
+    if (__builtin_expect((invalid & 0x80808080u) != 0, 0)) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned b = w[i/2] >> (16 * (i & 1));
+            if ((b & 0x7fu) == 0x7fu) out[i] = (out[i] & 0xffff8000u) | 0x7e00u;
+            if ((b & 0x7f00u) == 0x7f00u) out[i] = (out[i] & 0x8000ffffu) | 0x7e000000u;
         }
     }
 }
@@ -118,6 +116,8 @@ __device__ __forceinline__ void dec4x4(uint4 raw, int fmt, const __half* lut, un
         out[2 * i + 1] = __half_as_ushort(lut[b[2]]) | ((unsigned)__half_as_ushort(lut[b[3]]) << 16);
     }
 }
+
+// End of standalone FP8 decoder
 
 // ---------------------------------------------------------------- GEMV / small M (M <= 8)
 // 4 warps/block, 2 output channels/warp (8 output channels/block).
@@ -160,6 +160,81 @@ __device__ __forceinline__ void load16_ldg(const void* __restrict__ row, int off
             out[4 * i] = v.x; out[4 * i + 1] = v.y; out[4 * i + 2] = v.z; out[4 * i + 3] = v.w;
         }
     }
+}
+
+// M=1..2 for aligned E4M3FN groups, plus M=3 for G=128. One output
+// channel per warp. Token rows reuse the same decoded weight pair.
+// Placing the 7 magnitude bits at half bits 7..13 gives exactly w / 256,
+// including subnormals and signed zero. Restore that power of two after
+// accumulation. Even the smallest nonzero FP16 product here is 2^-41,
+// so this preserves the FP32 FMA sequence of gemv_w8a16.
+template <bool GROUPED, int MT = 1>
+__device__ __forceinline__ void gemv_e4m3_f16(
+        const __half* __restrict__ x, const u8* __restrict__ w,
+        const float* __restrict__ ws, const float* __restrict__ bias,
+        __half* __restrict__ y, int N, int K, int has_bias, int G = 128) {
+    const int n = blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (n >= N) return;
+
+    // K and G are multiples of 32. A 16-byte vector never crosses a group.
+    const bool pow2 = (G & (G - 1)) == 0;
+    const int shift = __ffs(G) - 1;
+    const int groups = pow2 ? (K >> shift) : K / G;
+    float total[MT] = {};
+    unsigned invalid = 0;
+#pragma unroll 1
+    for (int col = lane * 16; col < K; col += GEMV_BK) {
+        const uint4 raw = ld_cs_u4(w + (u64)n * K + col);
+        const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+        float xv[MT][16], dot[MT] = {};
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+            load16_ldg<DT_F16>(x + (u64)m * K, col, xv[m]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned v = words[i];
+            // Only +/-NaN produces bit 7 in a byte. No inter-byte carries.
+            invalid |= e4m3_nan_flags(v);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const unsigned b = __byte_perm(v, 0u, j ? 0x3424u : 0x1404u);
+                const unsigned h = e4m3_pair_div256(b);
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    dot[m] = fmaf(xv[m][4 * i + 2 * j], f.x, dot[m]);
+                    dot[m] = fmaf(xv[m][4 * i + 2 * j + 1], f.y, dot[m]);
+                }
+            }
+        }
+        const float sc = GROUPED ? ws[(u64)n * groups + (pow2 ? (col >> shift) : col / G)] : 1.f;
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+            total[m] = GROUPED ? fmaf(dot[m] * 256.f, sc, total[m]) : total[m] + dot[m];
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float a = GROUPED ? total[m] : (total[m] * 256.f) * ws[n];
+        if (invalid & 0x80808080u) a = __int_as_float(0x7fc00000);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (!lane) store_out(y, (u64)m * N + n, a + (has_bias ? bias[n] : 0.f));
+    }
+}
+
+
+extern "C" __global__ void tfp8_gemv_pc_f16(const __half* x, const u8* w, const float* ws,
+        const float* bias, __half* y, int N, int K, int has_bias, int G) {
+    gemv_e4m3_f16<false>(x, w, ws, bias, y, N, K, has_bias);
+}
+extern "C" __global__ void tfp8_gemv_g128_f16(const __half* x, const u8* w, const float* ws,
+        const float* bias, __half* y, int N, int K, int has_bias, int G) {
+    gemv_e4m3_f16<true>(x, w, ws, bias, y, N, K, has_bias);
+}
+extern "C" __global__ void tfp8_gemv_group_f16(const __half* x, const u8* w, const float* ws,
+        const float* bias, __half* y, int N, int K, int has_bias, int G) {
+    gemv_e4m3_f16<true>(x, w, ws, bias, y, N, K, has_bias, G);
 }
 
 template <typename XT, int DT, int MT, typename OutT>
@@ -300,6 +375,20 @@ __device__ __forceinline__ float row_scale_max(const float* __restrict__ wsr, in
     return m;
 }
 
+// The lanes that decode adjacent K fragments of one output channel
+// also share its maximum. Every lane in the warp participates, including
+// padded channels (their caller supplies a valid row pointer).
+template <int Width>
+__device__ __forceinline__ float group_max(const float* wsr, int ng) {
+    float m = 0.f;
+    for (int g = threadIdx.x % Width; g < ng; g += Width)
+        m = fmaxf(m, fabsf(wsr[g]));
+#pragma unroll
+    for (int d = Width / 2; d; d >>= 1)
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d, Width));
+    return m;
+}
+
 // Fold group ratio r = ws[n,g] / smax[n] (|r| <= 1) into 16 decoded fp16 weights.
 // Uses __hmul2 when |r| is in fp16 normal range (>= 2^-14, exact for power-of-two scales) and falls
 // back to fp32 multiply for extreme tiny ratios (< 2^-14) so extreme scale spans stay accurate.
@@ -319,6 +408,18 @@ __device__ __forceinline__ void fold_scale_h2(unsigned h2[8], float r) {
             __half2 o = __floats2half2_rn(f.x * r, f.y * r);
             h2[i] = *reinterpret_cast<unsigned*>(&o);
         }
+    }
+}
+
+// E4M3FN can apply the group ratio while restoring its exponent bias.
+// Other formats have no exponent correction to combine with the multiply.
+__device__ __forceinline__ void decode_folded(uint4 raw, int fmt, const __half* lut,
+                                               unsigned out[8], float ratio) {
+    if (fmt == FMT_E4M3FN) {
+        dec4x4_e4m3(raw, out, ratio);
+    } else {
+        dec4x4(raw, fmt, lut, out);
+        fold_scale_h2(out, ratio);
     }
 }
 
@@ -388,7 +489,8 @@ __device__ __forceinline__ void store_pair_dt(void* y, int out_dt, u64 row_off, 
     else                        store_pair((float*)y + row_off, gc0, N, v0, v1);
 }
 
-template <int BM, int BN, int BK, int IN_DT, bool HAS_SK, bool FAST_E4M3_PC = false>
+template <int BM, int BN, int BK, int IN_DT, bool HAS_SK, bool FAST_E4M3_PC = false,
+          bool FOLDED_E4M3 = false, int FIXED_GROUP = 0, bool STAGE_B = false>
 __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w,
                             const __half* __restrict__ lut, const float* __restrict__ ws,
                             float* __restrict__ partials, const float* __restrict__ bias,
@@ -399,15 +501,24 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
     constexpr int BK_H2 = BK / 2;
     constexpr int A_PAD = 4;
     constexpr int B_STRIDE = BK + 16;
+    // Each warp consumes eight output channels in the narrow FP16 tiles.
+    // The four adjacent lanes reading one channel already hold the 64-byte
+    // span in MMA order. Only X needs to pass through shared memory.
+    constexpr bool DIRECT_B = !STAGE_B && BN == 32 && IN_DT == DT_F16 && !HAS_SK &&
+                              (FOLDED_E4M3 || (FAST_E4M3_PC && BM == 32));
     constexpr int SUB64 = BK / 64;
     constexpr int A_STEPS = (BK / 8) / 8;
 
+    if constexpr (FOLDED_E4M3) {
+        if constexpr (FIXED_GROUP) G = FIXED_GROUP;
+        flags = 0;  // E4M3FN, FP16 output, no split K
+    }
     const int fmt = FAST_E4M3_PC ? FMT_E4M3FN : (flags & 3);
     const int out_dt = (flags >> 2) & 3;
     const int split_k = HAS_SK ? (flags >> 4) : 1;
 
     __shared__ __align__(128) unsigned sA[BM][BK_H2 + A_PAD];
-    __shared__ __align__(128) u8 sB[BN][B_STRIDE];
+    __shared__ __align__(128) u8 sB[DIRECT_B ? 1 : BN][B_STRIDE];
     __shared__ float sRowScale[BM];
     __shared__ __half sl[FAST_E4M3_PC ? 1 : 256];
 
@@ -443,20 +554,16 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
     const int bc_in = (lane % LANES_PER_ROW) * 16;
 
     const int ng = FAST_E4M3_PC ? 1 : (K / G);
-    const bool fold = FAST_E4M3_PC ? false : (ng > 1);
+    const bool fold = FOLDED_E4M3 || (!FAST_E4M3_PC && ng > 1);
     const bool g_pow2 = FAST_E4M3_PC ? true : ((G & (G - 1)) == 0);
     const int g_shift = FAST_E4M3_PC ? 0 : (__ffs(G) - 1);
-    float binv[NJ];
+    float binv[NJ], row_max[NJ] = {};
     if constexpr (!FAST_E4M3_PC) {
 #pragma unroll
         for (int nj = 0; nj < NJ; ++nj) {
             int gn = wn0 + nj * 8 + gid;
-            if (fold && gn < N) {
-                float bm = row_scale_max(ws + (u64)gn * ng, ng);
-                binv[nj] = bm > 0.f ? 1.f / bm : 0.f;
-            } else {
-                binv[nj] = 1.f;
-            }
+            row_max[nj] = fold ? group_max<4>(ws + (u64)(gn < N ? gn : 0) * ng, ng) : 1.f;
+            binv[nj] = row_max[nj] > 0.f ? 1.f / row_max[nj] : 0.f;
         }
     }
 
@@ -478,7 +585,8 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
 #pragma unroll
         for (int bi = 0; bi < B_ITERS; ++bi) {
             int r_loc = bi * ROWS_PER_LD + br_in;
-            int gn = wn0 + r_loc, gk = k0 + bc_in;
+            int gn = wn0 + (DIRECT_B ? gid : r_loc);
+            int gk = k0 + (DIRECT_B ? bi * 64 + tid_g * 16 : bc_in);
             braw[bi] = (gn < N && gk < K) ? ld_cs_u4(w + (u64)gn * K + gk) : make_uint4(0, 0, 0, 0);
         }
 
@@ -535,10 +643,12 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
             }
         }
 
+        if constexpr (!DIRECT_B) {
 #pragma unroll
-        for (int bi = 0; bi < B_ITERS; ++bi) {
-            int r_loc = bi * ROWS_PER_LD + br_in;
-            *reinterpret_cast<uint4*>(&sB[warp * (8 * NJ) + r_loc][bc_in]) = braw[bi];
+            for (int bi = 0; bi < B_ITERS; ++bi) {
+                int r_loc = bi * ROWS_PER_LD + br_in;
+                *reinterpret_cast<uint4*>(&sB[warp * (8 * NJ) + r_loc][bc_in]) = braw[bi];
+            }
         }
 
         const bool tile_scaled = (IN_DT != DT_F16) ? (__syncthreads_or(need_scale) != 0) : (__syncthreads(), false);
@@ -552,14 +662,21 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
                     ? (g_pow2 ? (k_sub >> g_shift) : (k_sub / G)) : 0;
 #pragma unroll
                 for (int nj = 0; nj < NJ; ++nj) {
-                    uint4 raw = *reinterpret_cast<const uint4*>(&sB[warp * (8 * NJ) + nj * 8 + gid][s64 * 64 + tid_g * 16]);
+                    uint4 raw;
+                    if constexpr (DIRECT_B) {
+                        static_assert(B_ITERS == SUB64 && NJ == 1 && IN_DT == DT_F16);
+                        raw = braw[s64];
+                    } else {
+                        raw = *reinterpret_cast<const uint4*>(&sB[warp * (8 * NJ) + nj * 8 + gid][s64 * 64 + tid_g * 16]);
+                    }
                     unsigned hb[8];
                     if constexpr (FAST_E4M3_PC) {
                         dec4x4_e4m3(raw, hb);
                     } else {
                         int gn = wn0 + nj * 8 + gid;
-                        dec4x4(raw, fmt, sl, hb);
-                        if (fold && gn < N && k_sub < K) fold_scale_h2(hb, ws[(u64)gn * ng + g_idx] * binv[nj]);
+                        const float ratio = (fold && gn < N && k_sub < K)
+                            ? ws[(u64)gn * ng + g_idx] * binv[nj] : 1.f;
+                        decode_folded(raw, fmt, sl, hb, ratio);
                     }
 #pragma unroll
                     for (int p = 0; p < 8; ++p) {
@@ -630,8 +747,9 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
                         } else {
                             const int k_sub = k0 + s64 * 64 + tid_g * 16;
                             const int g_idx = (fold && k_sub < K) ? (g_pow2 ? (k_sub >> g_shift) : (k_sub / G)) : 0;
-                            dec4x4(raw, fmt, sl, hb);
-                            if (fold && gn < N && k_sub < K) fold_scale_h2(hb, ws[(u64)gn * ng + g_idx] * binv[nj]);
+                            const float ratio = (fold && gn < N && k_sub < K)
+                                ? ws[(u64)gn * ng + g_idx] * binv[nj] : 1.f;
+                            decode_folded(raw, fmt, sl, hb, ratio);
                         }
                         const int a_base = s64 * 32 + tid_g * 8;
 #pragma unroll
@@ -656,8 +774,10 @@ __device__ void tc_cb_w8a16(const void* __restrict__ x, const u8* __restrict__ w
     for (int nj = 0; nj < NJ; ++nj) {
         int gc0 = wn0 + nj * 8 + 2 * tid_g, gc1 = gc0 + 1;
         if constexpr (!HAS_SK) {
-            float s0 = gc0 < N ? (FAST_E4M3_PC ? ws[gc0] : (fold ? row_scale_max(ws + (u64)gc0 * ng, ng) : ws[gc0])) : 0.f;
-            float s1 = gc1 < N ? (FAST_E4M3_PC ? ws[gc1] : (fold ? row_scale_max(ws + (u64)gc1 * ng, ng) : ws[gc1])) : 0.f;
+            float s0 = fold ? __shfl_sync(0xffffffff, row_max[nj], tid_g * 8)
+                            : (gc0 < N ? ws[gc0] : 0.f);
+            float s1 = fold ? __shfl_sync(0xffffffff, row_max[nj], tid_g * 8 + 4)
+                            : (gc1 < N ? ws[gc1] : 0.f);
             float b0 = (gc0 < N && has_bias) ? bias[gc0] : 0.f;
             float b1 = (gc1 < N && has_bias) ? bias[gc1] : 0.f;
 #pragma unroll
@@ -759,7 +879,7 @@ __device__ void gemm_w8a16_64(const __half* __restrict__ x, const u8* __restrict
     const u8* wb = w + (u64)gn * K + bc;
     const float* wsb = ws + (u64)(bl ? gn : 0) * ng;
     const bool fold = bl && ng > 1;
-    const float bmax = fold ? row_scale_max(wsb, ng) : 1.f;
+    const float bmax = ng > 1 ? group_max<2>(wsb, ng) : 1.f;
     const float binv = bmax > 0.f ? 1.f / bmax : 0.f;
 
     const int a_swiz = swiz32(ar, ac_c) * 8;
@@ -783,8 +903,7 @@ __device__ void gemm_w8a16_64(const __half* __restrict__ x, const u8* __restrict
         *reinterpret_cast<uint4*>(&sA[st][ar + 32][a_swiz]) = pa1;
         unsigned h2[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         if (bl) {
-            dec4x4(pb, fmt_id, sl, h2);
-            if (fold) fold_scale_h2(h2, pr * binv);
+            decode_folded(pb, fmt_id, sl, h2, fold ? pr * binv : 1.f);
         }
         *reinterpret_cast<uint4*>(&sB[st][br][b_swiz0]) = *reinterpret_cast<uint4*>(&h2[0]);
         *reinterpret_cast<uint4*>(&sB[st][br][b_swiz1]) = *reinterpret_cast<uint4*>(&h2[4]);
@@ -883,6 +1002,13 @@ __device__ void gemm_w8a16_64(const __half* __restrict__ x, const u8* __restrict
         return;
     }
     const bool has_xs = (xs != nullptr);
+    // The last MMA barrier released sA. Reuse it to route the decoded
+    // row maxima to the lanes storing output pairs without growing smem.
+    float* row_max = reinterpret_cast<float*>(sA);
+    if (ng > 1) {
+        if (!bc_h) row_max[br] = bmax;
+        __syncthreads();
+    }
     float xs0[2], xs1[2];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -893,8 +1019,8 @@ __device__ void gemm_w8a16_64(const __half* __restrict__ x, const u8* __restrict
 #pragma unroll
     for (int nj = 0; nj < 4; ++nj) {
         int gc0 = col0 + wc + 8 * nj + 2 * tid_g, gc1 = gc0 + 1;
-        float s0 = gc0 < N ? (ng > 1 ? row_scale_max(ws + (u64)gc0 * ng, ng) : ws[gc0]) : 0.f;
-        float s1 = gc1 < N ? (ng > 1 ? row_scale_max(ws + (u64)gc1 * ng, ng) : ws[gc1]) : 0.f;
+        float s0 = gc0 < N ? (ng > 1 ? row_max[gc0 - col0] : ws[gc0]) : 0.f;
+        float s1 = gc1 < N ? (ng > 1 ? row_max[gc1 - col0] : ws[gc1]) : 0.f;
         float b0 = (gc0 < N && has_bias) ? bias[gc0] : 0.f;
         float b1 = (gc1 < N && has_bias) ? bias[gc1] : 0.f;
 #pragma unroll
@@ -936,10 +1062,8 @@ __device__ void gemm_w8a16_128_e4m3(const __half* __restrict__ x, const u8* __re
     const __half* xa1 = x + (u64)(row0 + ar + 64) * K + ac;
     const u8* wb = w + (u64)gn * K + bc;
     const float* wsb = ws + (u64)(bl ? gn : 0) * ng;
-    float binv = 0.f;
-    if constexpr (FOLD) {
-        if (bl) { float bm = row_scale_max(wsb, ng); binv = bm > 0.f ? 1.f / bm : 0.f; }
-    }
+    const float bmax = FOLD ? group_max<2>(wsb, ng) : 1.f;
+    const float binv = bmax > 0.f ? 1.f / bmax : 0.f;
 
     const int a_swiz = swiz32(ar, ac_c) * 8;
     const int b_swiz0 = swiz32(br, bc_h * 2) * 8;
@@ -961,8 +1085,7 @@ __device__ void gemm_w8a16_128_e4m3(const __half* __restrict__ x, const u8* __re
         *reinterpret_cast<uint4*>(&sA[st][ar + 64][a_swiz]) = pa1;
         unsigned h2[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         if (bl) {
-            dec4x4_e4m3(pb, h2);
-            if constexpr (FOLD) fold_scale_h2(h2, pr * binv);
+            dec4x4_e4m3(pb, h2, FOLD ? pr * binv : 1.f);
         }
         *reinterpret_cast<uint4*>(&sB[st][br][b_swiz0]) = *reinterpret_cast<uint4*>(&h2[0]);
         *reinterpret_cast<uint4*>(&sB[st][br][b_swiz1]) = *reinterpret_cast<uint4*>(&h2[4]);
@@ -1038,6 +1161,13 @@ __device__ void gemm_w8a16_128_e4m3(const __half* __restrict__ x, const u8* __re
 
     const int gid = lane >> 2, tid_g = lane & 3;
     const bool has_xs = (xs != nullptr);
+    // The last MMA barrier released sA. Reuse it to route the decoded
+    // row maxima to the lanes storing output pairs without growing smem.
+    float* row_max = reinterpret_cast<float*>(sA);
+    if (FOLD) {
+        if (!bc_h) row_max[br] = bmax;
+        __syncthreads();
+    }
     float xs0[4], xs1[4];
 #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
@@ -1048,8 +1178,8 @@ __device__ void gemm_w8a16_128_e4m3(const __half* __restrict__ x, const u8* __re
 #pragma unroll
     for (int nj = 0; nj < 4; ++nj) {
         int gc0 = col0 + wc + 8 * nj + 2 * tid_g, gc1 = gc0 + 1;
-        float s0 = gc0 < N ? (FOLD ? row_scale_max(ws + (u64)gc0 * ng, ng) : ws[gc0]) : 0.f;
-        float s1 = gc1 < N ? (FOLD ? row_scale_max(ws + (u64)gc1 * ng, ng) : ws[gc1]) : 0.f;
+        float s0 = gc0 < N ? (FOLD ? row_max[gc0 - col0] : ws[gc0]) : 0.f;
+        float s1 = gc1 < N ? (FOLD ? row_max[gc1 - col0] : ws[gc1]) : 0.f;
         float b0 = (gc0 < N && has_bias) ? bias[gc0] : 0.f;
         float b1 = (gc1 < N && has_bias) ? bias[gc1] : 0.f;
 #pragma unroll
@@ -1073,10 +1203,249 @@ __device__ void gemm_w8a16_128_e4m3(const __half* __restrict__ x, const u8* __re
     }
 }
 
+// Dense Turing projection with complete tiles. A warp retains a 64x64
+// output tile in FP32 registers across the entire K reduction. Two shared
+// buffers hold 32 or 48 KiB in total for BM=128 or BM=256 respectively.
+template <int BM, bool GROUPED, bool VARIABLE_GROUP = false>
+__device__ void gemm_warp64(const __half* __restrict__ x, const u8* __restrict__ w,
+                            const float* __restrict__ ws, __half* __restrict__ y,
+                            int N, int K, int G = 128) {
+    constexpr int BN = 128, BK = 32, THREADS = BM;
+    constexpr int B_LOADS = 256 / THREADS;
+    __shared__ __align__(128) __half sA[2][BM][BK];
+    __shared__ __align__(128) __half sB[2][BN][BK];
+    int bx, by;
+    // Group adjacent M tiles so they reuse the same quantized weight slab.
+    constexpr bool reuse_weights = BM == 256 ? !VARIABLE_GROUP : GROUPED;
+    swizzle_cta<reuse_weights ? 4 : 1>(bx, by);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = by * BM, col0 = bx * BN;
+    const int wr = (warp >> 1) * 64, wc = (warp & 1) * 64;
+    const int ar = tid >> 2, ac = tid & 3, br = tid >> 1, bc = tid & 1;
+    const __half* xa = x + (u64)(row0 + ar) * K + ac * 8;
+    const u8* wb = w + (u64)(col0 + br) * K + bc * 16;
+    uint4 pa[4], pb[B_LOADS];
+    float scale[B_LOADS], row_max[B_LOADS], inv[B_LOADS];
+    // Dispatch admits only powers of two >= BK. Each 32-wide fetch
+    // therefore consumes a single scale, even with variable G.
+    const int shift = VARIABLE_GROUP ? __ffs(G) - 1 : 7;
+    const int ng = K >> shift;
+    if constexpr (GROUPED) {
+#pragma unroll
+        for (int i = 0; i < B_LOADS; ++i) {
+            const int n = col0 + br + i * (THREADS / 2);
+            row_max[i] = group_max<2>(ws + (u64)n * ng, ng);
+            inv[i] = row_max[i] > 0.f ? 1.f / row_max[i] : 0.f;
+        }
+    }
+    auto fetch = [&](int k) {
+#pragma unroll
+        for (int i = 0; i < B_LOADS; ++i) {
+            const u64 offset = (u64)i * (THREADS / 2) * K;
+            pb[i] = __ldg(reinterpret_cast<const uint4*>(wb + offset + k));
+            if constexpr (GROUPED) {
+                const int n = col0 + br + i * (THREADS / 2);
+                scale[i] = __ldg(ws + (u64)n * ng + (k >> shift));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const u64 offset = (u64)i * (THREADS / 4) * K;
+            pa[i] = __ldg(reinterpret_cast<const uint4*>(xa + offset + k));
+        }
+    };
+    auto stash = [&](int st) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = ar + i * (THREADS / 4);
+            *reinterpret_cast<uint4*>(&sA[st][row][swiz32(ar, ac) * 8]) = pa[i];
+        }
+#pragma unroll
+        for (int i = 0; i < B_LOADS; ++i) {
+            const int row = br + i * (THREADS / 2);
+            unsigned h[8];
+            dec4x4_e4m3(pb[i], h, GROUPED ? scale[i] * inv[i] : 1.f);
+            *reinterpret_cast<uint4*>(&sB[st][row][swiz32(br, bc * 2) * 8]) =
+                make_uint4(h[0], h[1], h[2], h[3]);
+            *reinterpret_cast<uint4*>(&sB[st][row][swiz32(br, bc * 2 + 1) * 8]) =
+                make_uint4(h[4], h[5], h[6], h[7]);
+        }
+    };
+
+    float acc[4][8][4] = {};
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    const int ra = wr + (lane & 15), rb = wc + (lane & 15);
+#pragma unroll 2
+    for (int k = 0, st = 0; k < K; k += BK, st ^= 1) {
+        if (k + BK < K) fetch(k + BK);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            unsigned a[4][4], b[4][4];
+            const int col = 2 * t + (lane >> 4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldmatrix_x4(a[i][0], a[i][1], a[i][2], a[i][3],
+                            smem_u32(&sA[st][ra + 16 * i][swiz32(ra, col) * 8]));
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                ldmatrix_x4(b[j][0], b[j][1], b[j][2], b[j][3],
+                            smem_u32(&sB[st][rb + 16 * j][swiz32(rb, col) * 8]));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                // Decode the next tile after both halves have been loaded.
+                if (2 * t + h == (reuse_weights ? 2 : 3) && k + BK < K) stash(st ^ 1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        mma_m16n8k8(acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3],
+                                    a[i][2*h], a[i][2*h+1], b[j/2][2*h+j%2]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Reuse the retired activation buffer to broadcast the group maxima.
+    float* maxima = reinterpret_cast<float*>(sA);
+    if constexpr (GROUPED) {
+#pragma unroll
+        for (int i = 0; i < B_LOADS; ++i)
+            if (!bc) maxima[br + i * (THREADS / 2)] = row_max[i];
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = row0 + wr + 16 * i + (lane >> 2);
+            const int col = wc + 8 * j + 2 * (lane & 3);
+            const float* s = GROUPED ? maxima + col : ws + col0 + col;
+            __half* dst = y + (u64)r * N + col0 + col;
+            // Match the original bias-free epilogue's +0 for a zero scale.
+            *reinterpret_cast<__half2*>(dst) =
+                __floats2half2_rn(__fmaf_rn(acc[i][j][0], s[0], 0.f),
+                                  __fmaf_rn(acc[i][j][1], s[1], 0.f));
+            *reinterpret_cast<__half2*>(dst + (u64)8 * N) =
+                __floats2half2_rn(__fmaf_rn(acc[i][j][2], s[0], 0.f),
+                                  __fmaf_rn(acc[i][j][3], s[1], 0.f));
+        }
+    }
+}
+
+// FP16 activations, E4M3FN weights. K is a multiple of 128 and N of 64.
+// Each warp streams its own 16 output channels. Interleave prefetches of
+// packed weights and activations with MMA, staging only activations in smem.
+// As in tc_cb_w8a16, lane t consumes K positions 16*t + {0..15}.
+template <int BM, bool PC, bool VARIABLE_GROUP = false>
+__device__ void fp8_pipe(const __half* __restrict__ x, const u8* __restrict__ qw,
+                         const float* __restrict__ ws, const float* __restrict__ bias,
+                         __half* __restrict__ y, int M, int N, int K, int has_bias, int G = 128) {
+    constexpr int BN = 64, BK = 64, MI = BM / 16, NJ = BN / 32;
+    // The variable path is restricted to power-of-two groups >= 32.
+    // Each lane decodes 16 adjacent values with the same group scale.
+    const int shift = VARIABLE_GROUP ? __ffs(G) - 1 : 7;
+    const int ng = PC ? 1 : K >> shift;
+    __shared__ __align__(128) unsigned sA[BM][BK / 2 + 4];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int gid = lane >> 2, tid_g = lane & 3;
+    const int row0 = blockIdx.y * BM;
+    const int wn0 = blockIdx.x * BN + (tid >> 5) * (8 * NJ);
+    float acc[MI][NJ][4] = {};
+    uint4 activations[MI];
+    uint4 packed[NJ];
+    float group_scale[NJ], bmax[NJ], binv[NJ];
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        int n = wn0 + j * 8 + gid;
+        bmax[j] = PC ? ws[n] : group_max<4>(ws + (u64)n * ng, ng);
+        binv[j] = bmax[j] > 0.f ? 1.f / bmax[j] : 0.f;
+    }
+
+    // N and K tiles are complete by dispatch. Four lanes read one contiguous
+    // 64-byte slice of a weight row. Mask only the final M tile.
+    auto prefetch = [&](int k0) {
+        const int k = k0 + tid_g * 16;
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            int n = wn0 + j * 8 + gid;
+            packed[j] = ld_cs_u4(qw + (u64)n * K + k);
+            group_scale[j] = PC ? 1.f : __ldg(ws + (u64)n * ng + (k >> shift));
+        }
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+            int m = row0 + i * 16 + (tid >> 3);
+            int col = k0 + (tid & 7) * 8;
+            activations[i] = m < M ? __ldg(reinterpret_cast<const uint4*>(x + (u64)m * K + col))
+                                   : make_uint4(0, 0, 0, 0);
+        }
+    };
+    prefetch(0);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < MI; ++i)
+            *reinterpret_cast<uint4*>(&sA[i * 16 + (tid >> 3)][(tid & 7) * 4]) = activations[i];
+        uint4 raw[NJ];
+        float scale[NJ];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            raw[j] = packed[j];
+            scale[j] = group_scale[j];
+        }
+        if (k0 + BK < K) prefetch(k0 + BK);
+        __syncthreads();
+
+        unsigned operands[NJ][8];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) dec4x4_e4m3(raw[j], operands[j], PC ? 1.f : scale[j] * binv[j]);
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                unsigned a0 = sA[i * 16 + gid][tid_g * 8 + p];
+                unsigned a1 = sA[i * 16 + gid + 8][tid_g * 8 + p];
+#pragma unroll
+                for (int j = 0; j < NJ; ++j)
+                    mma_m16n8k8(acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3],
+                                a0, a1, operands[j][p]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        int n = wn0 + j * 8 + 2 * tid_g;
+        float s0 = __shfl_sync(0xffffffff, bmax[j], tid_g * 8);
+        float s1 = __shfl_sync(0xffffffff, bmax[j], tid_g * 8 + 4);
+        float b0 = has_bias ? bias[n] : 0.f, b1 = has_bias ? bias[n + 1] : 0.f;
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+            int m = row0 + i * 16 + gid;
+            if (m < M) store_pair(y + (u64)m * N, n, N, fmaf(acc[i][j][0], s0, b0), fmaf(acc[i][j][1], s1, b1));
+            if (m + 8 < M) store_pair(y + (u64)(m + 8) * N, n, N, fmaf(acc[i][j][2], s0, b0), fmaf(acc[i][j][3], s1, b1));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- C entry points
 #define ARGS void* x, const u8* w, const __half* lut, const float* ws, const float* xs, \
              const float* bias, void* y, int M, int N, int K, int G, int has_bias, int fmt
 #define FWD (const __half*)x, w, lut, ws, xs, bias
+
+// Use the regular prepared-launch ABI for short batches.
+extern "C" __global__ void tfp8_gemv2_pc_f16(ARGS) {
+    gemv_e4m3_f16<false, 2>((const __half*)x, w, ws, bias, (__half*)y, N, K, has_bias);
+}
+extern "C" __global__ void tfp8_gemv2_g128_f16(ARGS) {
+    gemv_e4m3_f16<true, 2>((const __half*)x, w, ws, bias, (__half*)y, N, K, has_bias);
+}
+extern "C" __global__ void tfp8_gemv2_group_f16(ARGS) {
+    gemv_e4m3_f16<true, 2>((const __half*)x, w, ws, bias, (__half*)y, N, K, has_bias, G);
+}
+extern "C" __global__ void tfp8_gemv3_g128_f16(ARGS) {
+    gemv_e4m3_f16<true, 3>((const __half*)x, w, ws, bias, (__half*)y, N, K, has_bias);
+}
 
 #define GEMV_ENTRY(IN_T, IN_DT, OUT_T, NAME, MT_) \
     extern "C" __global__ void NAME(const IN_T* x, const u8* w, const __half* lut, const float* ws, \
@@ -1095,6 +1464,82 @@ __device__ void gemm_w8a16_128_e4m3(const __half* __restrict__ x, const u8* __re
 GEMV_TAG(__half, DT_F16, in_f16)
 GEMV_TAG(__nv_bfloat16, DT_BF16, in_bf16)
 GEMV_TAG(float, DT_F32, in_f32)
+
+// One warp computes 8 output channels for up to eight input rows. The
+// four lanes per row load matching 16-element fragments of X and W. Keep
+// the same K order and group normalization as tc_cb_w8a16 without staging
+// either operand in shared memory. Requires N % 32 == 0 and K % 128 == 0.
+extern "C" __global__ void tfp8_tc8_g128_f16(ARGS) {
+    const int row = (threadIdx.x >> 2) & 7, sub = threadIdx.x & 3;
+    const int first = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 8;
+    const int n = first + row, ng = K / 128;
+    const float* scales = ws + (u64)n * ng;
+    const float scale = group_max<4>(scales, ng);
+    const float inv = scale > 0.f ? 1.f / scale : 0.f;
+    const __half* xr = (const __half*)x + (u64)(row < M ? row : 0) * K;
+    float a = 0.f, b = 0.f, c = 0.f, d = 0.f;
+#pragma unroll 2
+    for (int col = sub * 16; col < K; col += 64) {
+        const uint4 raw = ld_cs_u4(w + (u64)n * K + col);
+        const uint4 lo = __ldg(reinterpret_cast<const uint4*>(xr + col));
+        const uint4 hi = __ldg(reinterpret_cast<const uint4*>(xr + col + 8));
+        const unsigned act[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        unsigned h[8];
+        dec4x4_e4m3(raw, h, scales[col / 128] * inv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            mma_m16n8k8(a, b, c, d, act[j], 0, h[j]);
+    }
+    const float s0 = __shfl_sync(0xffffffff, scale, sub * 8);
+    const float s1 = __shfl_sync(0xffffffff, scale, sub * 8 + 4);
+    const int dst = first + 2 * sub;
+    if (row < M)
+        store_pair((__half*)y + (u64)row * N, dst, N,
+                   fmaf(a, s0, has_bias ? bias[dst] : 0.f),
+                   fmaf(b, s1, has_bias ? bias[dst + 1] : 0.f));
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc16_g128_f16(ARGS) {
+    tc_cb_w8a16<16, 32, 256, DT_F16, false, false, true, 128>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, 128, has_bias, 0);
+}
+
+// Grouped E4M3FN, FP16 activation/output, no split-K. Keep the original
+// K order and group normalization. The narrower 32-column tile doubles
+// the grid at M=17..32 without duplicating any weight reads.
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc16_group_f16(ARGS) {
+    tc_cb_w8a16<16, 32, 256, DT_F16, false, false, true>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, G, has_bias, 0);
+}
+
+// Long reductions benefit from coalescing a full row chunk before
+// redistributing weights among lanes. Keep that path for K >= 8192.
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc16_long_g128_f16(ARGS) {
+    tc_cb_w8a16<16, 32, 256, DT_F16, false, false, true, 128, true>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, 128, has_bias, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc16_long_group_f16(ARGS) {
+    tc_cb_w8a16<16, 32, 256, DT_F16, false, false, true, 0, true>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, G, has_bias, 0);
+}
+
+// Full-width K tiles are optional for 32-row per-channel decode. The
+// scalar tail checks in tc_cb_w8a16 also handle incomplete output blocks.
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc32_narrow_pc(ARGS) {
+    tc_cb_w8a16<32, 32, 256, DT_F16, false, true>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, G, has_bias, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc32_g128_f16(ARGS) {
+    tc_cb_w8a16<32, 32, 256, DT_F16, false, false, true, 128>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, 128, has_bias, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc32_group_f16(ARGS) {
+    tc_cb_w8a16<32, 32, 128, DT_F16, false, false, true>(
+        x, w, lut, ws, (float*)xs, bias, y, M, N, K, G, has_bias, 0);
+}
 
 extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc16_f16(ARGS)        { tc_cb_w8a16<16, 32, 256, DT_F16,  false, false>(x, w, lut, ws, (float*)xs, bias, y, M, N, K, G, has_bias, fmt); }
 extern "C" __global__ void __launch_bounds__(128, 3) tfp8_tc16_bf16(ARGS)       { tc_cb_w8a16<16, 32, 256, DT_BF16, false, false>(x, w, lut, ws, (float*)xs, bias, y, M, N, K, G, has_bias, fmt); }
@@ -1123,10 +1568,198 @@ extern "C" __global__ void __launch_bounds__(128, 4) tfp8_gemm_bf16(ARGS)  { gem
 extern "C" __global__ void __launch_bounds__(128, 4) tfp8_gemm_f32(ARGS)   { gemm_w8a16_64<float, false>(FWD, (float*)y, M, N, K, G, has_bias, fmt); }
 extern "C" __global__ void __launch_bounds__(128, 4) tfp8_gemm64_sk(ARGS)  { gemm_w8a16_64<float, true>(FWD, (float*)y, M, N, K, G, has_bias, fmt); }
 
+extern "C" __global__ void __launch_bounds__(128, 2) tfp8_pipe64_pc(ARGS) {
+    fp8_pipe<64, true>((const __half*)x, w, ws, bias, (__half*)y, M, N, K, has_bias);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) tfp8_pipe64_g(ARGS) {
+    fp8_pipe<64, false>((const __half*)x, w, ws, bias, (__half*)y, M, N, K, has_bias);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) tfp8_pipe128_pc(ARGS) {
+    fp8_pipe<128, true>((const __half*)x, w, ws, bias, (__half*)y, M, N, K, has_bias);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) tfp8_pipe128_g(ARGS) {
+    fp8_pipe<128, false>((const __half*)x, w, ws, bias, (__half*)y, M, N, K, has_bias);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) tfp8_pipe64_group(ARGS) {
+    fp8_pipe<64, false, true>((const __half*)x, w, ws, bias, (__half*)y, M, N, K, has_bias, G);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) tfp8_pipe128_group(ARGS) {
+    fp8_pipe<128, false, true>((const __half*)x, w, ws, bias, (__half*)y, M, N, K, has_bias, G);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 1) tfp8_warp64_128_pc(ARGS) {
+    gemm_warp64<128, false>((const __half*)x, w, ws, (__half*)y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(128, 1) tfp8_warp64_128_g128(ARGS) {
+    gemm_warp64<128, true>((const __half*)x, w, ws, (__half*)y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) tfp8_warp64_256_pc(ARGS) {
+    gemm_warp64<256, false>((const __half*)x, w, ws, (__half*)y, N, K);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) tfp8_warp64_256_g128(ARGS) {
+    gemm_warp64<256, true>((const __half*)x, w, ws, (__half*)y, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 1) tfp8_warp64_128_group(ARGS) {
+    gemm_warp64<128, true, true>((const __half*)x, w, ws, (__half*)y, N, K, G);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) tfp8_warp64_256_group(ARGS) {
+    gemm_warp64<256, true, true>((const __half*)x, w, ws, (__half*)y, N, K, G);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) tfp8_gemm128_pc(ARGS) { (void)lut; gemm_w8a16_128_e4m3<false>((const __half*)x, w, ws, xs, bias, y, M, N, K, G, has_bias, fmt); }
 extern "C" __global__ void __launch_bounds__(256, 2) tfp8_gemm128_g(ARGS)  { (void)lut; gemm_w8a16_128_e4m3<true>((const __half*)x, w, ws, xs, bias, y, M, N, K, G, has_bias, fmt); }
 
 // ---------------------------------------------------------------- dequant (chunked backend)
+// Transpose a 32x128 tile in shared memory. XOR the vector index with
+// three row bits so each group of eight ldmatrix source rows spans the
+// shared-memory banks. The permutation is local to a single channel.
+__device__ __forceinline__ int dequant_vec(int r, int v) {
+    return r * 16 + (v ^ (r & 1) ^ ((r >> 2) & 6) ^ ((r & 2) << 1));
+}
+
+// Transpose a 32 x 256 tile while it is still FP8. One 16-bit ldmatrix
+// element holds adjacent K bytes. Each lane obtains 8 output channels
+// at two K offsets, so the conversion writes two aligned 128-bit vectors.
+// The packed shared tile holds 8192 bytes instead of 16384 decoded bytes.
+extern "C" __global__ void tfp8_dequant_packed_t(
+        const u8* __restrict__ w, const float* __restrict__ ws, __half* __restrict__ out,
+        int N, int K, int groups, int G) {
+    __shared__ __align__(128) uint4 tile[512];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n0 = blockIdx.x * 32, k0 = blockIdx.y * 256;
+    const int r = tid >> 4, v = tid & 15;
+    const uint4 raw = ld_cs_u4(w + (u64)(n0 + r) * K + k0 + 16 * v);
+    const int first_k = k0 + warp * 16;
+    // G is a multiple of 16. All K positions covered by a warp share
+    // one group. Lane j broadcasts the scale for output channel n0 + j.
+    const float sc = ws[groups == 1 ? (u64)(n0 + lane) :
+                       (u64)(n0 + lane) * groups + first_k / G];
+    tile[dequant_vec(r, v)] = raw;
+    __syncthreads();
+    const int src = ((lane & 6) << 2) + (lane & 1) + 2 * (lane >> 3);
+    const unsigned addr = smem_u32(&tile[dequant_vec(src, warp)]);
+    uint4 data;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
+                 : "=r"(data.x), "=r"(data.y), "=r"(data.z), "=r"(data.w) : "r"(addr));
+
+    const unsigned pairs[4] = {data.x, data.y, data.z, data.w};
+    const int col = (lane & 3) * 8;
+    unsigned h[8];
+    const float common = __shfl_sync(0xffffffff, sc, 0);
+    // Compare the bits to distinguish +0 and -0 scales.
+    if (__all_sync(0xffffffff, __float_as_uint(sc) == __float_as_uint(common))) {
+        unsigned reordered[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            reordered[i] = __byte_perm(pairs[i], 0u, 0x3120);
+        dec4x4_e4m3<true>(make_uint4(reordered[0], reordered[1], reordered[2], reordered[3]), h, common);
+    } else {
+        const float rb = sc * 256.f;
+        const bool exact = __all_sync(0xffffffff, fabsf(rb) <= 65504.f &&
+                                      __half2float(__float2half_rn(rb)) == rb);
+        unsigned invalid = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned word = pairs[i];
+            invalid |= e4m3_nan_flags(word);
+            const float s0 = __shfl_sync(0xffffffff, sc, col + 2*i);
+            const float s1 = __shfl_sync(0xffffffff, sc, col + 2*i + 1);
+            const __half2 factor = __floats2half2_rn(s0 * 256.f, s1 * 256.f);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                // For one K position select the same byte from both channels.
+                const unsigned b = __byte_perm(word, 0u, j ? 0x3414 : 0x2404);
+                const unsigned bits = e4m3_pair_div256(b);
+                const __half2 decoded = *reinterpret_cast<const __half2*>(&bits);
+                __half2 result;
+                if (__builtin_expect(exact, 1)) {
+                    result = __hmul2(decoded, factor);
+                } else {
+                    float2 t = __half22float2(decoded);
+                    result = __floats2half2_rn((t.x * 256.f) * s0, (t.y * 256.f) * s1);
+                }
+                h[2*i+j] = *reinterpret_cast<unsigned*>(&result);
+            }
+        }
+        if (__builtin_expect((invalid & 0x80808080u) != 0, 0)) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const unsigned b = pairs[i] >> (8*j);
+                    if ((b & 0x7fu) == 0x7fu) h[2*i+j] = (h[2*i+j] & 0xffff8000u) | 0x7e00u;
+                    if ((b & 0x7f0000u) == 0x7f0000u) h[2*i+j] = (h[2*i+j] & 0x8000ffffu) | 0x7e000000u;
+                }
+            }
+        }
+    }
+    __half* dst = out + (u64)(first_k + 2 * (lane >> 2)) * N + n0 + col;
+    *reinterpret_cast<uint4*>(dst) = make_uint4(h[0], h[2], h[4], h[6]);
+    *reinterpret_cast<uint4*>(dst + N) = make_uint4(h[1], h[3], h[5], h[7]);
+}
+
+extern "C" __global__ void tfp8_dequant_e4m3_ldmatrix(
+        const u8* __restrict__ w, const float* __restrict__ ws, __half* __restrict__ out,
+        int N, int K, int groups, int G) {
+    __shared__ __align__(128) uint4 tile[512];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int r = tid >> 3, v = (tid & 7) * 2;
+    const int n0 = blockIdx.x * 32, k0 = blockIdx.y * 128;
+    const int n = n0 + r, k = k0 + v * 8;
+    const uint4 raw = ld_cs_u4(w + (u64)n * K + k);
+    const float s = ws[groups == 1 ? (u64)n : (u64)n * groups + k / G];
+    unsigned h[8];
+    dec4x4_e4m3<true>(raw, h, s);
+    tile[dequant_vec(r, v)] = make_uint4(h[0], h[1], h[2], h[3]);
+    tile[dequant_vec(r, v + 1)] = make_uint4(h[4], h[5], h[6], h[7]);
+    __syncthreads();
+
+    // Each 8x8 matrix contributes one adjacent channel pair per lane.
+    // Interleave the four row sets to assemble a single contiguous store.
+    const int src = ((lane & 6) << 2) + (lane & 1) + 2 * (lane >> 3);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int col = (tid >> 5) + j * 8;
+        const unsigned a = smem_u32(&tile[dequant_vec(src, col)]);
+        uint4 data;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
+                     : "=r"(data.x), "=r"(data.y), "=r"(data.z), "=r"(data.w) : "r"(a));
+        __half* dst = out + (u64)(k0 + col * 8 + (lane >> 2)) * N + n0 + (lane & 3) * 8;
+        *reinterpret_cast<uint4*>(dst) = data;
+    }
+}
+
+// Decode a 32 x 64 E4M3FN tile directly into [K,N] for cuBLAS NN.
+// Four lanes read one 64-byte row. XOR 4 pairs adjacent rows at the
+// same K offset, transposing 2x2 half blocks entirely in registers.
+extern "C" __global__ void __launch_bounds__(128) tfp8_dequant_e4m3_t(
+        const u8* __restrict__ w, const float* __restrict__ ws, __half* __restrict__ out,
+        int N, int K, int groups, int G) {
+    const int n = blockIdx.x * 32 + (threadIdx.x >> 2);
+    const int k = blockIdx.y * 64 + (threadIdx.x & 3) * 16;
+    const uint4 raw = ld_cs_u4(w + (u64)n * K + k);
+    const float s = ws[groups == 1 ? (u64)n : (u64)n * groups + k / G];
+    unsigned h[8];
+    dec4x4_e4m3<true>(raw, h, s);
+    // First pair adjacent channels, then exchange the other column
+    // with the next pair. Four adjacent outputs share a 64-bit store.
+    unsigned pairs[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned peer = __shfl_xor_sync(0xffffffff, h[i], 4);
+        pairs[i] = __byte_perm(h[i], peer, (n & 1) ? 0x3276 : 0x5410);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned lo = pairs[2*i], hi = pairs[2*i+1];
+        const unsigned peer = __shfl_xor_sync(0xffffffff, (n & 2) ? lo : hi, 8);
+        __half* dst = out + (u64)(k + 4*i + (n & 3)) * N + (n & ~3);
+        *reinterpret_cast<uint2*>(dst) = make_uint2((n & 2) ? peer : lo, (n & 2) ? hi : peer);
+    }
+}
+
 // Fused decode+scale into a caller-provided FP16 buffer: out[n,k] = dec(wq[n,k]) * ws[n, k/G].
 // One 16-byte weight chunk per thread, one row per block-y. K % 16 == 0, G % 16 == 0 so all 16
 // elements in a chunk belong to the same scale group (1 scale load instead of 16 divisions).
@@ -1150,15 +1783,19 @@ extern "C" __global__ void tfp8_dequant_f16(const u8* __restrict__ w, const __ha
         for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < nchunk; c += gridDim.x * blockDim.x) {
             const int col = c << 4;
             uint4 raw = ld_cs_u4(w + (u64)n * K + col);
-            unsigned h2[8];
-            dec4x4(raw, fmt, lut_ptr, h2);
             const float s = per_chan ? s_pc : wsr[g_pow2 ? (col >> g_shift) : (col / G)];
             unsigned ho[8];
+            if (fmt == FMT_E4M3FN) {
+                dec4x4_e4m3<true>(raw, ho, s);
+            } else {
+                unsigned h2[8];
+                dec4x4(raw, fmt, lut_ptr, h2);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2[i]));
-                __half2 o = __floats2half2_rn(f.x * s, f.y * s);
-                ho[i] = *reinterpret_cast<unsigned*>(&o);
+                for (int i = 0; i < 8; ++i) {
+                    float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2[i]));
+                    __half2 o = __floats2half2_rn(f.x * s, f.y * s);
+                    ho[i] = *reinterpret_cast<unsigned*>(&o);
+                }
             }
             __half* o = out + (u64)n * K + col;
             *reinterpret_cast<uint4*>(o) = *reinterpret_cast<const uint4*>(&ho[0]);
@@ -1580,3 +2217,36 @@ extern "C" __global__ void tfp8_quant_blk_bf16(const __nv_bfloat16* w, u8* q, fl
     { quantize_block_impl(w, q, s, ng, G, QUANT_FWD); }
 extern "C" __global__ void tfp8_quant_blk_f32(const float* w, u8* q, float* s, int ng, int G, QUANT_ARGS)
     { quantize_block_impl(w, q, s, ng, G, QUANT_FWD); }
+
+// Training fake quantization. Scales are computed by the training recipe, so
+// block and tensor modes retain its exact rounding and zero-group policy.
+// The compact variant stores the unscaled FP8 values losslessly in half;
+// tensor scales are then applied once to the FP32 GEMM result.
+extern "C" __global__ void tfp8_train_cast(const float* x, const float* scales,
+                                           const __half* table, void* out, u64* counts,
+                                           int count, int block32, int e5, int compact) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool nz = false, flushed = false;
+    if (i < count) {
+        float scale = scales ? scales[block32 ? i >> 5 : 0] : 1.f;
+        float raw = x[i];
+        float v = __fdiv_rn(raw, scale);
+        u8 code = e5 ? enc_fp8_rne(v, QuantFormat{2, 15, 127, 57344.f})
+                     : enc_fp8_rne(v, QuantFormat{3, 7, 127, 448.f});
+        __half h = table[code];
+        float result = compact ? __half2float(h) : __half2float(h) * scale;
+        if (compact) static_cast<__half*>(out)[i] = h;
+        else static_cast<float*>(out)[i] = result;
+        nz = raw != 0.f;
+        flushed = nz && result == 0.f;
+    }
+    // Include inactive tail lanes in both block-wide reductions.
+    if (counts) {
+        int n = __syncthreads_count(nz);
+        int f = __syncthreads_count(flushed);
+        if (threadIdx.x == 0) {
+            atomicAdd(counts, (u64)n);
+            if (f) atomicAdd(counts + 1, (u64)f);
+        }
+    }
+}

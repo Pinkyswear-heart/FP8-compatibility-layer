@@ -1,6 +1,6 @@
 # FP8 转译算力实测报告 — RTX 2080 Ti (Turing, sm_75)
 
-> **注意：只针对 NVIDIA GeForce RTX 2080 Ti，其他型号尚不明确。**
+> 性能数据来自 RTX 2080 Ti。GTX 10/16、RTX 20/30 系列的执行路径和安装方式见[项目说明](../README.md)。
 
 > 对象：`tfp8`（Turing 上以 W8A16 模拟 FP8 的推理库）
 > 机器：RTX 2080 Ti / Xeon E5-2666 v3 / Windows 10 / torch 2.14.1+cu132

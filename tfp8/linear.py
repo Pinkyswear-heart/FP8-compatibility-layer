@@ -3,18 +3,18 @@
 Execution paths, chosen per call by M = number of activation rows:
   M <= 8           fused GEMV  (decode FP8 on read, FP32 FMA)
   8 < M < large_m  fused WMMA GEMM (decode in tile, FP16 tensor core, FP32 accumulate)
-  M >= large_m     'fused' as above, or 'chunked': FP16 weight slices and FP32 cuBLAS
-                   results share a single bounded workspace (default 32 MiB).
+  M >= large_m     'auto' selects 'fused' or 'chunked'. The latter uses FP16 weight
+                   slices and FP32 accumulation, writing directly to the output
+                   where possible, with a bounded workspace (default 32 MiB).
   CPU / no NVRTC   PyTorch reference (dequantize + matmul)
 """
 import math
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from . import _ext
-from ._chunked import chunked_linear
+from ._chunked import chunked_linear, portable_linear
 from .formats import get_format, lut
 from .quantize import activation_to_fp16, dequantize_weight, quantize_weight
 
@@ -31,15 +31,15 @@ class FP8Linear(nn.Module):
     precision_owner = "tfp8"
 
     def __init__(self, in_features, out_features, bias=True, fmt="e4m3fn", group_size=None,
-                 out_dtype=torch.bfloat16, large_m=256, large_m_backend="chunked",
+                 out_dtype=torch.bfloat16, large_m=256, large_m_backend="auto",
                  workspace_mb=32, nan_check=True, device=None, *, _quantized=None):
         super().__init__()
         if in_features <= 0 or out_features <= 0:
             raise ValueError(f"in_features and out_features must be > 0, got ({in_features}, {out_features})")
         if large_m < 0 or workspace_mb < 0:
             raise ValueError(f"large_m and workspace_mb must be >= 0, got ({large_m}, {workspace_mb})")
-        if large_m_backend not in ("fused", "chunked"):
-            raise ValueError("large_m_backend must be 'fused' or 'chunked'")
+        if large_m_backend not in ("auto", "fused", "chunked"):
+            raise ValueError("large_m_backend must be 'auto', 'fused' or 'chunked'")
         self.in_features, self.out_features = in_features, out_features
         self.fmt = get_format(fmt).name
         self.group_size = in_features if group_size is None else group_size
@@ -114,7 +114,7 @@ class FP8Linear(nn.Module):
         """Resolved once per layer instead of per call. Same conditions as the old _kernel_ok,
         minus the activation: K % 32, G % 32, CUDA and the NVRTC module must all be present."""
         K, G = self.in_features, self.group_size
-        return (K % 32 == 0 and G % 32 == 0 and _ext.available())
+        return (K % 32 == 0 and G % 32 == 0 and _ext.available(self.qweight.get_device()))
 
     @classmethod
     def from_linear(cls, lin: nn.Linear, fmt="e4m3fn", group_size=None, pow2_scale=True, **kw):
@@ -185,15 +185,16 @@ class FP8Linear(nn.Module):
         qw = _ext._aligned_contig(self.qweight, 16)
         wsc = _ext._aligned_contig(self.weight_scale, 0)
 
-        def dequant_into(w16, n0, n1):
+        def dequant_into(w16, n0, n1, *, transpose=False):
             if n0 == 0 and n1 == self.out_features:
-                _ext.dequant_into(w16, qw, lut16, wsc, self.group_size, self.fmt)
+                _ext.dequant_into(w16, qw, lut16, wsc, self.group_size, self.fmt, transpose=transpose)
             else:
                 _ext.dequant_into(w16, qw[n0:n1], lut16, wsc[n0:n1],
-                                  self.group_size, self.fmt)
+                                  self.group_size, self.fmt, transpose=transpose)
 
         return chunked_linear(x16, xs, self.out_features, self.bias_f32,
-                              self.out_dtype, self.workspace_mb, dequant_into)
+                              self.out_dtype, self.workspace_mb, dequant_into,
+                              direct_blas=True, can_transpose=self.fmt == "e4m3fn", fp8_panels=True)
 
     def _gemv_launch(self, x_dtype):
         """Prepared GEMV launch for this layer, or None when the fast path does not apply.
@@ -222,8 +223,68 @@ class FP8Linear(nn.Module):
                                                    self.out_dtype, self.group_size, self.fmt)
         return p
 
+    def decode_into(self, x, out):
+        """Decode 1 to 128 tokens into caller-owned output storage.
+
+        Reuse a separate contiguous [M, N] tensor for repeated [M, K] inputs.
+        The next call overwrites it. Like other out= operations this is for
+        inference only. For hooks or autograd use the regular module call.
+        """
+        m = x.size(0) if x.ndim == 2 else 0
+        if (not 1 <= m <= _ext.PREPARED_MAXM or x.size(1) != self.in_features
+                or out.shape != (m, self.out_features)
+                or out.dtype != self.out_dtype or out.device != x.device or not out.is_contiguous()
+                or out.requires_grad or x.requires_grad):
+            raise ValueError("decode_into requires [M,K] input and contiguous [M,N] output (1 <= M <= 128) "
+                             "on the same device, matching out_dtype and without gradients")
+        buffers = self._buffers
+        overlaps = torch._C._overlaps
+        if (overlaps(out, x) or overlaps(out, buffers["qweight"]) or overlaps(out, buffers["weight_scale"])
+                or (buffers["bias_f32"] is not None and overlaps(out, buffers["bias_f32"]))):
+            raise ValueError("decode_into output must not share storage with inputs or layer buffers")
+        if ((self._nan_checks >= 3 or not self.nan_check) and self.fallback is None
+                and self._kernels_ok and x.is_cuda and x.is_contiguous() and not (x.data_ptr() & 15)
+                and (m <= _ext.GEMV_MAXM or m < self.large_m)):
+            p = self._gemv_launch(x.dtype)
+            if (p is not None and p._pc is not None and m < len(p.fn_by_m)
+                    and x.get_device() == p.dev and _ext._CUR_DEV() == p.dev):
+                self.stats["gemv" if m <= _ext.GEMV_MAXM else "gemm"] += 1
+                # A raw driver launch bypasses PyTorch's normal in-place tracking.
+                torch.autograd.graph.increment_version(out)
+                return p.launch_pc(x, out) if m == 1 else p(x, m, out=out)
+        return out.copy_(self(x))
+
+    def _use_chunked(self, rows, x):
+        if rows < self.large_m or self.large_m_backend == "fused":
+            return False
+        if self.large_m_backend == "chunked":
+            return True
+        # Measured crossover for Turing E4M3FN projections. Keep the original
+        # policy for other devices, irregular tiles and FP32 direct output.
+        if (self.fmt != "e4m3fn" or x.dtype != torch.float16
+                or self.out_dtype != torch.float16 or self.bias_f32 is not None
+                or self.in_features % 128 or self.out_features % 128
+                or min(self.in_features, self.out_features) < 2048
+                or torch.cuda.get_device_capability(x.device) != (7, 5)):
+            return True
+        elems = self.in_features * self.out_features
+        if elems <= 12 * 1024**2:
+            return rows > 1024
+        # At medium M the 64x64 warp tile avoids a complete decoded weight
+        # allocation. Larger batches benefit more from the cuBLAS pipeline.
+        if (self.out_features == 4096 and (
+                (self.group_size == self.in_features and rows in (512, 768, 1024))
+                or (self.in_features == 4096 and rows == 512 and self.group_size in (32, 64, 128, 256)))
+                and _ext._warp64_tile(rows, self.out_features, self.in_features, self.group_size)):
+            return False
+        # Other single-tile projections cross over at M=512
+        # under direct FP16 cuBLAS; multi-tile FFN projections still favor fused at 512.
+        if self.workspace_mb and 2 * elems <= (self.workspace_mb << 20):
+            return rows >= 512
+        return rows > 512
+
     def forward(self, x):
-        # Decode fast path (M <= GEMV_MAXM rows, contiguous 16B-aligned CUDA input, past the first
+        # Prepared decode path (up to 128 rows, contiguous 16B-aligned CUDA input, past the first
         # NaN-checked calls): the GEMV kernel only needs x's data pointer and M, so an [B, T, K]
         # input is neither reshaped in nor out -- each torch reshape costs ~4-5 us on this path,
         # about as much as the rest of the Python around the launch.
@@ -231,12 +292,17 @@ class FP8Linear(nn.Module):
                 and self._kernels_ok and x.is_cuda and x.is_contiguous()
                 and (x.data_ptr() & 15) == 0):
             shape = x.shape
-            if shape[-1] == self.in_features:
+            if shape and shape[-1] == self.in_features:
                 M = x.numel() // shape[-1]
-                if 0 < M <= _ext.GEMV_MAXM:
+                if (0 < M <= _ext.GEMV_MAXM or
+                        (_ext.GEMV_MAXM < M <= _ext.PREPARED_MAXM and M < self.large_m
+                         and x.dtype is self.out_dtype is torch.float16 and self.fmt == "e4m3fn")):
                     p = self._gemv_launch(x.dtype)
-                    if p is not None and x.get_device() == p.dev and _ext._CUR_DEV() == p.dev:
-                        self.stats["gemv"] += 1
+                    if (p is not None and M < len(p.fn_by_m)
+                            and x.get_device() == p.dev and _ext._CUR_DEV() == p.dev):
+                        self.stats["gemv" if M <= _ext.GEMV_MAXM else "gemm"] += 1
+                        if len(shape) == 2:
+                            return p.launch_pc(x) if M == 1 and p._pc is not None else p(x, M)
                         return p(x, M, shape[:-1] + (self.out_features,))
         if self.fallback is not None:
             self.stats["fallback"] += 1
@@ -259,9 +325,13 @@ class FP8Linear(nn.Module):
         # ~17 us, so each Python check that can be hoisted is worth more than kernel tuning.
         if not x2.is_cuda or not self._ensure_kernels_ok():
             self.stats["torch"] += 1
-            y = F.linear(x2.float(), self.dequantized_weight(), self.bias_f32).to(self.out_dtype)
+            def decode(start, end):
+                return dequantize_weight(self.qweight[start:end], self.weight_scale[start:end],
+                                         self.fmt, self.group_size)
+            y = portable_linear(x2, self.out_features, self.bias_f32, self.out_dtype,
+                                self.workspace_mb, decode)
         else:
-            if M >= self.large_m and self.large_m_backend == "chunked":
+            if self._use_chunked(M, x2):
                 self.stats["chunked"] += 1
                 x16, xs = _ext._prepare_for_gemm(x2)
                 y = self._chunked(x16, xs)

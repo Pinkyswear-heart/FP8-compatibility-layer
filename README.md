@@ -1,19 +1,21 @@
 # FP8 Compatibility Layer
 
-在**没有原生 FP8 / FP4 硬件**的 NVIDIA Turing 显卡（RTX 2080 Ti，sm_75）上运行 **FP8、4-bit W4A16 与 TBF16** 模型的兼容层及多精度实测工具。
+面向 **GeForce GTX 10、GTX 16、RTX 20 和 RTX 30 系列**的 FP8、4-bit W4A16 与 TBF16 推理兼容层及多精度实测工具。低精度权重以紧凑编码和缩放因子常驻显存。
 
-低精度权重以紧凑编码 + 缩放因子常驻显存：融合路径在 kernel 内即时解码，分块路径在有上限的临时工作区内解码并喂给 FP16 Tensor Core（FP32 累加），无需常驻完整 FP16 权重副本。
+| 显卡 | 默认执行路径 | 验证情况 |
+| --- | --- | --- |
+| GTX 10 系列（Pascal，如 1060、1080 Ti） | PyTorch 分块解码，FP32 矩阵乘法 | 兼容路径已在 2080 Ti 强制运行，待 Pascal 实机验证 |
+| GTX 16 系列（如 1650、1660 Ti） | 同上，按 GTX 16 型号识别 | 待实机验证 |
+| RTX 20 系列（如 2060、2080 Ti） | 按设备编译 sm_75 融合内核 | 2080 Ti 实机回归通过 |
+| RTX 30 系列（如 3060、3090） | 按设备编译 sm_86 融合内核 | 三组 CUDA 源码交叉编译通过，待实机验证 |
 
-> 这个项目省的是**显存和带宽**，不是算力。Turing 没有 FP8 / FP4 张量核，它不会让你得到“原生 FP8 / FP4 算力”，但可以把原本 OOM 的 14B LLM 与 FLUX.1-dev 装进 11 GB 显存，并在带宽受限的 decode 阶段获得数倍提速。具体数字见下方[实测结果](#实测结果rtx-2080-ti)。
-
-> [!IMPORTANT]
-> **本项目只针对 NVIDIA GeForce RTX 2080 Ti。** 所有 kernel 的参数、性能数据和正确性验证都只在这张卡上做过。其他型号能否运行、结果是否正确、性能如何，目前都**尚不明确**，请勿直接套用。
+PyTorch 兼容路径支持 FP8、NVFP4、MXFP4、NF4 和两种 INT4。它按块展开权重，保留压缩存储。此路径的 `workspace_mb` 用于估算分块大小，PyTorch 中间张量、输出和库工作区会带来额外开销。小显存卡建议先用小模型测试。下文的性能、寄存器和显存实测数据来自 RTX 2080 Ti。
 
 ## 特性
 
 - **17 种机器学习精度格式统一管理**（[precision_runtime.py](precision_runtime.py)）：
   - **7 种 FP8 格式 + MXFP8 (`G=32`)**：`E4M3FN`、`E5M2`、`E4M3FNUZ`、`E5M2FNUZ`、`E4M3-IEEE`、`E3M4`（+6 dB）和 `E2M5`（最高 +10.3 dB）。对有 PyTorch 原生类型的格式，测试逐一核对全部 256 个编码；通用查表路径使用 512 B 共享内存缓存。
-  - **5 种 4-bit W4A16 格式**（[demos/nvfp4_demo.py](demos/nvfp4_demo.py)、[w4a16_formats.py](w4a16_formats.py)）：`NVFP4`（Blackwell `E2M1 + G=16 E4M3FN + FP32`，4.50 b/w）、`MXFP4`（OCP `G=32 E8M0`，4.25 b/w）、`NF4`（QLoRA 16 档分位点，共享内存查表）、`INT4-Sym` 与 `INT4-Asym`。共 27 个 NVRTC `sm_75` 核函数，全部零寄存器溢出（`LocalB = 0`）。
+  - **5 种 4-bit W4A16 格式**（[demos/nvfp4_demo.py](demos/nvfp4_demo.py)、[w4a16_formats.py](w4a16_formats.py)）：`NVFP4`（Blackwell `E2M1 + G=16 E4M3FN + FP32`，4.50 b/w）、`MXFP4`（OCP `G=32 E8M0`，4.25 b/w）、`NF4`（QLoRA 16 档分位点，共享内存查表）、`INT4-Sym` 与 `INT4-Asym`。共 40 个 NVRTC `sm_75` 核函数（含融合寄存器流水 `pipe64/128` 与零共享内存转置解码核），全部零寄存器溢出（`LocalB = 0`）。
   - **5 种原生高精度 + `TBF16`**：`FP16`、`BF16`、`TBF16`、`FP32`、`TF32`。`TBF16` 通过 2 的幂次逐行缩放借壳 Turing FP16 Tensor Core，保持 BF16 动态范围且大矩阵比原生 BF16 快 **8.1×**。
 - **编码器与缩放粒度**：最近偶数舍入（RNE）+ 饱和防 Inf；支持 per-tensor、per-channel、per-K-group（16 / 32 / 64 / 128），scale 支持 FP32、FP16、E4M3FN 与 UE8M0（2 的幂）。
 - **融合反量化与有界分块 kernel**：
@@ -28,24 +30,42 @@
 
 ## 更新说明（2026-12）
 
-相较上一版本（`52b0101`），本次更新包含以下主要改动：
+### 2026-12-26 更新
+1. **FP8 大矩阵与中小 Batch 全面加速（严格 FP32 累加，`rel_l2 = 0.0`）**：
+   - 新增私有 FP32 累加直出 cuBLAS 句柄 [tfp8/_blas.py](tfp8/_blas.py)（零 workspace、支持 FP32 标量 `alpha`）与双面板异步解码-计算流水重叠（`_overlap_projection`）、均衡分块宽度（`_balanced_width`）以及零共享内存转置解码核 `tfp8_dequant_e4m3_t`。
+   - 新增 `FIXED_K` 单 token GEMV、`64×64` warp tile（`M=512..1024`）及 `M=1..128` 预准备分发路径（`decode_into` 扩展至 128 token）。
+   - 在 366 W RTX 2080 Ti 上，`4096³` Eager / CUDA Graph 达 **85.64 / 85.35 TFLOPS**（占纯 FP16 cuBLAS 88.10 TF 的 **97.2%**），28 秒连续长烤稳态 **83.73 TFLOPS**，`8192×4096²` 达 **86.63 TFLOPS**，`M=16/32` 延迟最高缩短超 50%。
+2. **4-bit 全格式直出 cuBLAS + 转置解码与 `M=1` 提速**：
+   - `NVFP4`（通过 FP32 标量 `alpha=s_global` 免 FP16 下溢）与 `MXFP4 / NF4 / INT4-Sym / INT4-Asym` 全部接入私有 FP32 累加直出 cuBLAS 及零共享内存转置解码核（`nvfp4_dequant_f16_t`、`w4_dequant_*_t`），补齐 `MXFP4` 融合 `tc16/32/64` 与 `pipe64/128` 核。
+   - 重构 `nvfp4_gemv_m1` 降低寄存器至 57 regs（0 溢出）并加入 `M=1` 快速分发路径；`4096³` 达 **80.6–83.7 TFLOPS**（+25%–27%），3 层 FFN 在 `M=1..4096` 全区间追平并反超 FP8（1B Llama Graph Decode `156.4 / 155.4 tok/s`）。
+3. **多代显卡兼容与训练模拟加速**：
+   - 完善 GTX 10 / GTX 16 便携分块 PyTorch 路径（`portable_linear`）与 RTX 20 / RTX 30 跨架构编译验证（[tests/test_gpu_compat.py](tests/test_gpu_compat.py)、[tests/check_cuda_archs.py](tests/check_cuda_archs.py)，`sm_75/80/86/89` 全通过）。
+   - `train/fp8_sim.py` 新增 `tensor_core=True` 紧凑半精度加速路径与 CUDA Graph 训练回放验证（[tests/test_compute.py](tests/test_compute.py)）。
+4. **许可证升级为 `MITNC-1.1`**：[LICENSE](LICENSE) 由冻结的 `MITNC-1.0` 更新为最新版 **MIT + No Capture License (`MITNC-1.1`, `SPDX: LicenseRef-MITNC-1.1`)**（Source-Available 许可，从按实体排除升级为基于行为的 No Capture 条款，保留 TDM 权利与完整 Safe Harbors / Exit Ramp 机制）。
 
-1. **FP8 多格式与分块内存预算**：扩展至 7 种 ML FP8 格式 + `MXFP8 (G=32)`；`tfp8_dequant_f16` 新增 512 B 共享内存 LUT 缓存；引入 [tfp8/_chunked.py](tfp8/_chunked.py) 统一 `workspace_mb` 有界工作区；[tests/test_tfp8.py](tests/test_tfp8.py) 扩展至 **40 项**回归门禁并全部通过。
-2. **新增 4-bit W4A16 与 `TBF16` 运行时**：新增 `NVFP4 / MXFP4 / NF4 / INT4-Sym / INT4-Asym` 27 个零溢出 `sm_75` 核函数与统一运行时 [precision_runtime.py](precision_runtime.py)。其中 `NF4` 码表迁入 `__shared__` 后 `4096² M=1` 提速 **2.92×**（`184.3 → 63.1 µs`）；`TBF16` 将 Turing 上 BF16 兼容计算从 `7.11 TF` 提升至 **57.70 TF（8.12×）**；单层权重显存相对 FP16 压缩 **72%–73%**，可在 11 GB 显存中运行 14B LLM 与 FLUX.1-dev。
+### 2026-12 早期更新（相对 `52b0101`）
+
+1. **FP8 多格式与分块内存预算**：扩展至 7 种 ML FP8 格式 + `MXFP8 (G=32)`；`tfp8_dequant_f16` 新增 512 B 共享内存 LUT 缓存；引入 [tfp8/_chunked.py](tfp8/_chunked.py) 统一 `workspace_mb` 有界工作区；[tests/test_tfp8.py](tests/test_tfp8.py) 扩展至 **50+ 项**回归门禁并全部通过。
+2. **新增 4-bit W4A16 与 `TBF16` 运行时**：新增 `NVFP4 / MXFP4 / NF4 / INT4-Sym / INT4-Asym` 零溢出 `sm_75` 核函数与统一运行时 [precision_runtime.py](precision_runtime.py)。其中 `NF4` 码表迁入 `__shared__` 后 `4096² M=1` 提速 **2.92×**（`184.3 → 63.1 µs`）；`TBF16` 将 Turing 上 BF16 兼容计算从 `7.11 TF` 提升至 **57.70 TF（8.12×）**；单层权重显存相对 FP16 压缩 **72%–73%**，可在 11 GB 显存中运行 14B LLM 与 FLUX.1-dev。
 3. **新增真实场景 AI 画图测试（文生图 + 图生图）**：新增 [image_scenarios.py](image_scenarios.py)，支持 Diffusers 真实 UNet/DiT 权重热替换与零下载全流程管线（含 TextEncoder、VAE、CFG、`strength` 图生图），并在大模型构建后主动清理显存碎片，消除 Windows WDDM 换页抖动，FLUX.1-dev `1024²` 20 步文生图实测稳定在 **24.49 s**（图生图 12 步 **14.83 s**）。
 4. **新增 PySide6 图形化控制台**：新增 [gui_switcher.py](gui_switcher.py) 与 [launch_gui.bat](launch_gui.bat)，支持实时切换精度、查看显存估算与运行全套基准；修复 Windows Qt6 Fusion 暗黑模式下 `QComboBox` 下拉列表白底白字问题。
-5. **许可证变更为 `MITNC-1.0`**：[LICENSE](LICENSE) 由原 `MIT` 切换为 **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX: LicenseRef-MITNC-1.0`)**，保留一般 MIT 使用权限，同时排除 Anthropic, PBC 及其关联方/爬虫/训练评估管线的授权并保留 TDM 权利。
+5. **许可证切换至 `MITNC` 系列**：由原 `MIT` 切换为 `MITNC-1.0`，并于 2026-12-26 更新至 `MITNC-1.1`。
 
 ## 环境要求
 
-- **NVIDIA GeForce RTX 2080 Ti（Turing，sm_75）**：这是目前唯一支持的显卡。其他型号（包括其他 Turing 卡）的兼容性尚不明确
-- Python 3.10+、PyTorch（CUDA 版，需要带 `torch.float8_*` dtype 和 NVRTC）
+- NVIDIA 显卡和支持该架构的 PyTorch CUDA 构建。融合路径还需要 PyTorch 的 NVRTC 编译、模块加载及驱动接口，接口缺失时主运行库会回退至 PyTorch。
+- Python 3.10+、PyTorch（CUDA 版，需要带 `torch.float8_*` dtype）
 - 可选依赖：图形界面需 `PySide6`；Diffusers 预训练画图引擎需 `diffusers`、`transformers`、`safetensors`、`accelerate`
 - 只编译 C++ 宿主测试程序时才需要 MSVC（`cl`）
 
+**GTX 10 系列**请在独立虚拟环境中先安装支持 Pascal 的 PyTorch。以下示例采用 [PyTorch 官方历史版本](https://pytorch.org/get-started/previous-versions/)中的 CUDA 12.6 构建。CUDA 13.x 构建已移除 Pascal 支持，切换计算路径也无法弥补底层缺失的支持。[PyTorch 架构支持说明](https://dev-discuss.pytorch.org/t/introducing-cuda-13-2-and-deprecating-cuda-12-8-release-2-12/3337)
+
 ```bash
-pip install -r requirements.txt
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install -r requirements.txt
 ```
+
+**GTX 16、RTX 20 和 RTX 30 系列**可保留已有的 CUDA 版 PyTorch，再运行 `python -m pip install -r requirements.txt`。
 
 ## 快速开始
 
@@ -53,8 +73,11 @@ pip install -r requirements.txt
 
 ```bash
 python -m tfp8                    # 自检 + 环境报告
-python -I tests/test_tfp8.py      # 数值、分块显存和异常回退测试
+python -I tests/test_gpu_compat.py  # 目标显卡的运行路径和数值检查
+python -I tests/test_tfp8.py      # 融合内核、分块显存和异常回退测试
 ```
+
+检查 `python -m tfp8` 输出的 `gpu` 和 `backend`。在多卡机器上，可在启动 Python 或 GUI 前用 PowerShell 设置 `$env:CUDA_VISIBLE_DEVICES="1"` 选择第二张物理卡。也可以在 Python 中把模型和输入都放到同一个 `cuda:i`。要在 RTX 卡上单独验证兼容路径，在启动前设置 `$env:TFP8_FORCE_TORCH="1"`，用 `Remove-Item Env:TFP8_FORCE_TORCH` 取消。
 
 ### 在自己的模型上使用
 
@@ -248,8 +271,8 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 - 融合 GEMM 是教学级 tile 实现（约 19–21 TFLOPS），远低于 cuBLAS FP16（约 76 TFLOPS）。M 大时默认走 chunked 路径。
 - 在 Windows/WDDM 上，经 ctypes 启动一次 kernel 就要约 28 µs，小层（≤16 MB）的 decode 只能达到 FP16 cuBLAS 的 0.86–1.01×。
 - `FP8Linear.from_fp8_checkpoint` 只校验 dtype 和 scale 形状，还没有对接任何社区 checkpoint 的真实 metadata 布局。
-- **只在单张共享使用的 RTX 2080 Ti 上测过，其他型号尚不明确。** 即使在 2080 Ti 上，绝对耗时会受外部负载和时钟状态影响，比值更有参考价值。
+- **性能数据只在单张共享使用的 RTX 2080 Ti 上测过。** 即使在 2080 Ti 上，绝对耗时会受外部负载和时钟状态影响，比值更有参考价值。
 
 ## 许可证
 
-[MITNC-1.0（MIT + NO CLAUDE License）](LICENSE)（`SPDX: LicenseRef-MITNC-1.0`）
+[MITNC-1.1（MIT + No Capture License）](LICENSE)（`SPDX: LicenseRef-MITNC-1.1`，Source-Available License）

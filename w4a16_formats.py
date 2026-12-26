@@ -1,22 +1,20 @@
-"""Unified 4-bit (W4A16) Machine Learning Formats for Turing (sm_75) with zero-spill NVRTC kernels.
+"""Unified 4-bit (W4A16) Machine Learning Formats with NVRTC and PyTorch backends.
 
 Supported 4-bit ML formats:
   * nvfp4     : NVIDIA Blackwell NVFP4 — FP4 E2M1 + G=16 FP8 E4M3FN block scale + FP32 global scale (4.50 b/w)
-                (delegates to demos/nvfp4_demo.NVFP4Linear with specialized gemv/tc16/tc32 kernels)
+                (delegates to demos/nvfp4_demo.NVFP4Linear with specialized GEMV and Tensor Core kernels)
   * mxfp4     : OCP Microscaling MXFP4 — FP4 E2M1 + G=32 E8M0 power-of-two block scale (4.25 b/w)
   * nf4       : QLoRA NormalFloat4 (bitsandbytes) — 16 Gaussian quantiles + G={32,64,128} FP16 scale
   * int4_sym  : GPTQ / llama.cpp Q4_0 style symmetric INT4 [-7..+7] + G={32,64,128} FP16 scale
   * int4_asym : AWQ / GPTQ-asym / MLX Q4_1 style asymmetric UINT4 [0..15] + G={32,64,128} FP16 (scale, min)
 
-All kernels compile at runtime via NVRTC with zero local-memory spills (LocalB = 0) and are
-CUDA-Graph safe.
+The accelerated kernels compile at runtime via NVRTC. GTX 10/16 use tiled PyTorch decoding.
 """
 from __future__ import annotations
 
 import ctypes
 import os
 import sys
-import time
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -27,11 +25,11 @@ for p in (str(ROOT_DIR), str(DEMOS_DIR)):
 
 import torch
 import torch.nn as nn
-from torch.cuda._utils import _cuda_load_module, _get_gpu_runtime_library, _nvrtc_compile
 
 from tfp8 import _ext
-from tfp8._chunked import chunked_linear
-from nvfp4_demo import E2M1_LUT, NVFP4Linear
+from tfp8._chunked import chunked_linear, codebook, portable_linear
+from nvfp4_demo import E2M1_CUDA_SRC, E2M1_LUT, E2M1_PAIRS, NVFP4Linear, fp4_tc_tile, pack_e2m1
+from nvfp4_demo import _load_kernels as _fp4_kernels
 
 # Exact bitsandbytes / QLoRA NF4 16-level codebook (information-theoretically optimal for N(0,1))
 NF4_LEVELS = [
@@ -111,16 +109,7 @@ __device__ __forceinline__ u8 ld_cs_u8(const void* p) {
     return static_cast<u8>(v);
 }
 
-// Single-PRMT dual E2M1 decode -> packed half2 (same sm_75 trick as NVFP4)
-__device__ __forceinline__ unsigned dec2_e2m1_h2(u8 packed) {
-    unsigned m0 = packed & 7u;
-    unsigned m1 = (packed >> 4) & 7u;
-    unsigned sel = (m0 << 4) | (m1 << 12);
-    unsigned mag = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
-    unsigned sgn = ((unsigned)(packed & 0x08u) << 12) | ((unsigned)(packed & 0x80u) << 24);
-    return mag | sgn;
-}
-
+""" + E2M1_CUDA_SRC + r"""
 __device__ __forceinline__ u8 enc1_e2m1_rne(float v) {
     unsigned s = signbit(v) ? 8u : 0u;
     float a = fabsf(v);
@@ -153,29 +142,32 @@ __device__ __forceinline__ u8 enc_e8m0_ceil(float s) {
 }
 
 // ------------------------------------------------------------------ 1. Fused GPU Quantizers
-// MXFP4: 1 thread per 32-element block -> 16 packed bytes + 1 E8M0 scale byte
+// Eight lanes per scale. Each warp issues coalesced loads for four groups
+// instead of 32 scalar loads per lane with a 64-byte stride.
 extern "C" __global__ void w4_quant_mxfp4(const __half* __restrict__ w, u8* __restrict__ qw,
                                           u8* __restrict__ sc, int num_blocks) {
-    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.x * 16 + threadIdx.x / 8;
     if (b >= num_blocks) return;
-    const __half* wp = w + (u64)b * 32ull;
-    float v[32];
-    float amax = 0.f;
+    const int lane = threadIdx.x & 7;
+    const unsigned mask = 255u << (threadIdx.x & 24);
+    const u64 i = (u64)b * 8 + lane;
+    uint2 raw = reinterpret_cast<const uint2*>(w)[i];
+    float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    float2 c = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    float peak = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(c.x), fabsf(c.y)));
 #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        v[i] = __half2float(wp[i]);
-        amax = fmaxf(amax, fabsf(v[i]));
+    for (int d = 4; d > 0; d >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 8));
+    u8 e = peak > 0.f ? enc_e8m0_ceil(peak / 6.f) : 0;
+    if (!lane) sc[b] = e;
+    unsigned packed = 0;
+    if (e) {
+        // The reciprocal of a power-of-two scale is exact for FP16 inputs.
+        float inv = __uint_as_float((254u - e) << 23);
+        packed = enc1_e2m1_rne(a.x * inv) | (enc1_e2m1_rne(a.y * inv) << 4)
+               | (enc1_e2m1_rne(c.x * inv) << 8) | (enc1_e2m1_rne(c.y * inv) << 12);
     }
-    u8 e = (amax > 0.f) ? enc_e8m0_ceil(amax / 6.0f) : 0u;
-    sc[b] = e;
-    float denom = (amax > 0.f) ? dec_e8m0_f32(e) : 0.f;
-    u8* qp = qw + (u64)b * 16ull;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        u8 q0 = (denom > 0.f) ? enc1_e2m1_rne(v[2 * i] / denom) : 0u;
-        u8 q1 = (denom > 0.f) ? enc1_e2m1_rne(v[2 * i + 1] / denom) : 0u;
-        qp[i] = static_cast<u8>(q0 | (q1 << 4));
-    }
+    reinterpret_cast<unsigned short*>(qw)[i] = (unsigned short)packed;
 }
 
 // NF4: 1 warp per group (supports G = 32, 64, 128)
@@ -280,10 +272,11 @@ __device__ __forceinline__ void decode16_f32(uint2 raw, float sc, float mn, cons
         static_cast<u8>((raw.y >> 16) & 0xFFu), static_cast<u8>((raw.y >> 24) & 0xFFu),
     };
     if constexpr (FMT == 0) {
-        // MXFP4: single-PRMT dual E2M1 -> half2 -> float2 * sc
+        unsigned halves[8];
+        decode16_e2m1(raw, halves);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            unsigned h = dec2_e2m1_h2(bytes[i]);
+            unsigned h = halves[i];
             float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
             out[2 * i]     = f.x * sc;
             out[2 * i + 1] = f.y * sc;
@@ -482,6 +475,49 @@ extern "C" __global__ void w4_dequant_int4_sym(const u8* qw, const void* sc, con
     { w4_dequant_impl<2>(qw, sc, mn, out, N, K, G); }
 extern "C" __global__ void w4_dequant_int4_asym(const u8* qw, const void* sc, const void* mn, __half* out, int N, int K, int G)
     { w4_dequant_impl<3>(qw, sc, mn, out, N, K, G); }
+
+// Transposed 32x64 W4A16 decode directly into [K,N] for cuBLAS NN (zero transpose smem).
+template <int FMT>
+__device__ void w4_dequant_t_impl(const u8* __restrict__ qw, const void* __restrict__ sc_ptr,
+                                  const void* __restrict__ mn_ptr, __half* __restrict__ out,
+                                  int N, int K, int G) {
+    __shared__ float s_nf4[FMT == 1 ? 16 : 1];
+    if constexpr (FMT == 1) {
+        if (threadIdx.x < 16) s_nf4[threadIdx.x] = c_nf4[threadIdx.x];
+        __syncthreads();
+    }
+    const int n = blockIdx.x * 32 + (threadIdx.x >> 2);
+    const int k = blockIdx.y * 64 + (threadIdx.x & 3) * 16;
+    const int ng = K / G;
+    const int g_shift = __ffs(G) - 1;
+    uint2 raw = ld_cs_u2(qw + (u64)n * (K >> 1) + (k >> 1));
+    float sc, mn;
+    load_group_params<FMT>(sc_ptr, mn_ptr, (u64)n * ng + (k >> g_shift), sc, mn);
+    float wf[16];
+    decode16_f32<FMT>(raw, sc, mn, s_nf4, wf);
+    unsigned h[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        __half2 v = __floats2half2_rn(wf[2 * i], wf[2 * i + 1]);
+        h[i] = *reinterpret_cast<const unsigned*>(&v);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned peer = __shfl_xor_sync(0xffffffff, h[i], 4);
+        const unsigned v = __byte_perm(h[i], peer, (n & 1) ? 0x3276 : 0x5410);
+        __half* dst = out + (u64)(k + 2 * i + (n & 1)) * N + (n & ~1);
+        *reinterpret_cast<unsigned*>(dst) = v;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) w4_dequant_mxfp4_t(const u8* qw, const void* sc, const void* mn, __half* out, int N, int K, int G)
+    { w4_dequant_t_impl<0>(qw, sc, mn, out, N, K, G); }
+extern "C" __global__ void __launch_bounds__(128) w4_dequant_nf4_t(const u8* qw, const void* sc, const void* mn, __half* out, int N, int K, int G)
+    { w4_dequant_t_impl<1>(qw, sc, mn, out, N, K, G); }
+extern "C" __global__ void __launch_bounds__(128) w4_dequant_int4_sym_t(const u8* qw, const void* sc, const void* mn, __half* out, int N, int K, int G)
+    { w4_dequant_t_impl<2>(qw, sc, mn, out, N, K, G); }
+extern "C" __global__ void __launch_bounds__(128) w4_dequant_int4_asym_t(const u8* qw, const void* sc, const void* mn, __half* out, int N, int K, int G)
+    { w4_dequant_t_impl<3>(qw, sc, mn, out, N, K, G); }
 """
 
 _W4_KERNEL_NAMES = [
@@ -491,10 +527,9 @@ _W4_KERNEL_NAMES = [
     "w4_gemv_int4_sym_m1", "w4_gemv_int4_sym_m4", "w4_gemv_int4_sym_m8",
     "w4_gemv_int4_asym_m1", "w4_gemv_int4_asym_m4", "w4_gemv_int4_asym_m8",
     "w4_dequant_mxfp4", "w4_dequant_nf4", "w4_dequant_int4_sym", "w4_dequant_int4_asym",
+    "w4_dequant_mxfp4_t", "w4_dequant_nf4_t", "w4_dequant_int4_sym_t", "w4_dequant_int4_asym_t",
 ]
 
-_W4_MOD = None
-_W4_FUNCS = {}
 _K_Q_MX = ("t", "t", "t", "i")
 _K_Q_G = ("t", "t", "t", "i", "i")
 _K_Q_ASYM = ("t", "t", "t", "t", "i", "i")
@@ -502,39 +537,16 @@ _K_GEMV = ("t", "t", "t", "t", "t", "t", "i", "i", "i", "i", "i")
 _K_DEQ = ("t", "t", "t", "t", "i", "i", "i")
 
 
-def load_w4_kernels():
-    global _W4_MOD
-    if _W4_MOD is None:
-        major, minor = torch.cuda.get_device_capability(0)
-        t0 = time.perf_counter()
-        cubin, _ = _nvrtc_compile(W4_CUDA_SRC, _W4_KERNEL_NAMES[0], f"{major}{minor}", None, ["--std=c++17"])
-        _W4_MOD = _cuda_load_module(cubin, _W4_KERNEL_NAMES)
-        for name in _W4_KERNEL_NAMES:
-            _W4_FUNCS[name] = _W4_MOD[name].func
-        dt = time.perf_counter() - t0
-        print(f"[w4a16] NVRTC compiled {len(_W4_KERNEL_NAMES)} kernels for sm_{major}{minor} in {dt:.2f}s")
-    return _W4_FUNCS
-
-
-def _launch_w4(name: str, grid, block, args, kinds):
-    drv = _ext._driver()
-    fn = load_w4_kernels()[name]
-    key = ("w4a16", name, kinds)
-    slot = drv["slots"].get(key)
-    if slot is None:
-        slot = drv["slots"][key] = _ext._holders(drv["ctypes"], kinds)
-    holders, arr = slot
-    for h, a in zip(holders, args):
-        h.value = a.data_ptr() if isinstance(a, torch.Tensor) else (0 if a is None else a)
-    rc = drv["launch"](fn, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0,
-                       drv["stream"](0), arr, None)
-    if rc != 0:
-        raise RuntimeError(f"cuLaunchKernel({name}) failed: {rc}")
+load_w4_kernels = _ext.KernelGroup(W4_CUDA_SRC, _W4_KERNEL_NAMES)
+_launch_w4 = load_w4_kernels.launch
 
 
 def audit_w4_kernels() -> list[dict]:
     """Return register / local-spill / smem stats for every W4A16 kernel."""
     funcs = load_w4_kernels()
+    if not funcs:
+        return []
+    from torch.cuda._utils import _get_gpu_runtime_library
     lib = _get_gpu_runtime_library()
     cuFuncGetAttribute = lib.cuFuncGetAttribute
     cuFuncGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p]
@@ -552,7 +564,7 @@ def audit_w4_kernels() -> list[dict]:
 
 
 class W4A16Linear(nn.Module):
-    """Drop-in 4-bit Linear supporting MXFP4, NF4 (QLoRA), INT4-Sym, and INT4-Asym on Turing sm_75."""
+    """Drop-in 4-bit Linear supporting MXFP4, NF4 (QLoRA), INT4-Sym, and INT4-Asym."""
 
     def __init__(
         self,
@@ -614,8 +626,11 @@ class W4A16Linear(nn.Module):
         w16 = lin.weight.data.half().contiguous()
         ng = K // m.group_size
         num_groups = N * ng
-        if fmt == "mxfp4":
-            _launch_w4("w4_quant_mxfp4", ((num_groups + 255) // 256, 1, 1), (256, 1, 1),
+        if not w16.is_cuda or not load_w4_kernels(w16.get_device()):
+            m._quantize_torch(w16)
+        elif fmt == "mxfp4":
+            w16 = _ext._aligned_contig(w16, 8)
+            _launch_w4("w4_quant_mxfp4", ((num_groups + 15) // 16, 1, 1), (128, 1, 1),
                        [w16, m.qweight, m.scales, num_groups], _K_Q_MX)
         elif fmt == "nf4":
             _launch_w4("w4_quant_nf4", ((num_groups + 3) // 4, 1, 1), (128, 1, 1),
@@ -629,6 +644,55 @@ class W4A16Linear(nn.Module):
         if lin.bias is not None:
             m.bias_f32.copy_(lin.bias.data.float())
         return m
+
+    def _quantize_torch(self, w):
+        rows = max(1, (1 << 20) // self.in_features)
+        if self.fmt == "nf4":
+            levels = NF4_LUT.to(w.device)
+            mid = (levels[:-1] + levels[1:]) * 0.5
+        for i in range(0, self.out_features, rows):
+            sl = slice(i, i + rows)
+            v = w[sl].float().reshape(-1, self.in_features // self.group_size, self.group_size)
+            peak = v.abs().amax(-1)
+            if self.fmt == "mxfp4":
+                exp = torch.ceil(torch.log2(peak / 6)).clamp(-127, 127)
+                self.scales[sl].copy_(exp + 127)
+                denom = torch.where(peak > 0, torch.exp2(exp), 1.0)
+                self.qweight[sl].copy_(pack_e2m1(v / denom.unsqueeze(-1)))
+                continue
+            if self.fmt == "int4_asym":
+                low = v.amin(-1)
+                self.mins[sl].copy_(low)
+                v = v - low.unsqueeze(-1)
+                peak = v.amax(-1) / 15
+            elif self.fmt == "int4_sym":
+                peak = peak / 7
+            self.scales[sl].copy_(peak)
+            scale = self.scales[sl].float().unsqueeze(-1)
+            norm = torch.where(scale > 0, v / scale, 0.0)
+            if self.fmt == "nf4":
+                codes = torch.bucketize(norm, mid)
+            elif self.fmt == "int4_sym":
+                codes = norm.round().clamp(-7, 7) + 8
+            else:
+                codes = norm.round().clamp(0, 15)
+            pairs = codes.byte().reshape(v.shape[0], -1, 2)
+            self.qweight[sl].copy_(pairs[..., 0] | (pairs[..., 1] << 4))
+
+    def _decode(self, start, end):
+        qw = self.qweight[start:end]
+        scale = self.scales[start:end].float().unsqueeze(-1)
+        if self.fmt == "mxfp4":
+            pairs = codebook(E2M1_PAIRS, qw.device)[qw.long()]
+            return (pairs.reshape(end - start, -1, 32) * torch.exp2(scale - 127)).flatten(1)
+        codes = torch.stack((qw & 15, qw >> 4), -1).reshape(end - start, -1, self.group_size)
+        if self.fmt == "nf4":
+            values = codebook(NF4_LUT, qw.device)[codes.long()]
+        elif self.fmt == "int4_sym":
+            values = codes.float() - 8
+        else:
+            return (codes.float() * scale + self.mins[start:end, :, None]).flatten(1)
+        return (values * scale).flatten(1)
 
     def weight_bytes(self) -> int:
         b = self.qweight.numel() + self.scales.numel() * self.scales.element_size()
@@ -669,10 +733,23 @@ class W4A16Linear(nn.Module):
         mn = self.mins.double().unsqueeze(-1)
         return (nibs.double() * sc + mn).reshape(N, K)
 
+    def _apply(self, fn, recurse=True):
+        self._prepared = None
+        # The kernels read bias as float*, even after an enclosing model.half().
+        # Keep all packed buffer types and preserve the original FP32 values.
+        def apply_buffer(t):
+            result = fn(t)
+            if result.dtype != t.dtype:
+                return t.to(device=result.device)
+            return result
+
+        return super()._apply(apply_buffer, recurse=recurse)
+
     def _ensure_prepared(self):
         if self._prepared is None:
             drv = _ext._driver()
-            funcs = load_w4_kernels()
+            dev = self.qweight.get_device()
+            funcs = load_w4_kernels(dev)
             holders, arr = _ext._holders(drv["ctypes"], _K_GEMV)
             mn = self.mins if self.mins is not None else self.scales
             b = self.bias_f32 if self.bias_f32 is not None else self.scales
@@ -682,13 +759,51 @@ class W4A16Linear(nn.Module):
                  self.in_features, self.group_size, int(self.bias_f32 is not None)],
             ):
                 h.value = a.data_ptr() if isinstance(a, torch.Tensor) else (0 if a is None else a)
-            self._prepared = (drv["launch"], drv["stream"], funcs, holders, arr, holders[0], holders[5], holders[6])
+            fn_m1 = funcs[f"w4_gemv_{self.fmt}_m1"]
+            m1_fast = None
+            fast = getattr(torch._C, "_FastCudaLauncher", None)
+            if fast is not None:
+                try:
+                    m1_fast = fast(fn_m1.value, 4, 0, "OOOOOOiiiii", 0)
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
+            m1_info = (dev, (self.out_features + 7) // 8, (1, self.out_features),
+                       (self.out_features, 1), fn_m1, m1_fast,
+                       self.qweight, self.scales, mn, b, int(self.bias_f32 is not None))
+            self._prepared = (drv["launch"], drv["stream"], funcs, holders, arr,
+                              holders[0], holders[5], holders[6], m1_info)
         return self._prepared
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        p = self._prepared
+        if (p is not None and x.is_cuda and x.dtype is _ext._F16 and x.is_contiguous()
+                and not (x.data_ptr() & 15) and x.numel() == self.in_features
+                and x.shape and x.shape[-1] == self.in_features):
+            dev, gx, y_size, y_stride, fn_m1, m1_fast, qw, sc, mn_buf, b_buf, has_b = p[8]
+            if x.get_device() == dev and _ext._CUR_DEV() == dev:
+                if x.dim() == 2 and _ext._empty_strided_cuda is not None:
+                    y = _ext._empty_strided_cuda(y_size, y_stride, _ext._F16)
+                else:
+                    y = x.new_empty(x.shape[:-1] + (self.out_features,))
+                if m1_fast is not None:
+                    m1_fast(gx, 1, 1, p[1](dev), x, qw, sc, mn_buf, b_buf, y,
+                            1, self.out_features, self.in_features, self.group_size, has_b)
+                    return y
+                p[5].value = x.data_ptr()
+                p[6].value = y.data_ptr()
+                p[7].value = 1
+                rc = p[0](fn_m1, gx, 1, 1, 128, 1, 1, 0, p[1](dev), p[4], None)
+                if rc != 0:
+                    raise RuntimeError(f"cuLaunchKernel(w4_gemv_{self.fmt}) failed: {rc}")
+                return y
         shape = x.shape
         if not shape or shape[-1] != self.in_features:
             raise ValueError(f"W4A16Linear expected last dim {self.in_features}, got shape {tuple(shape)}")
+        if x.device != self.qweight.device:
+            raise ValueError(f"Input on {x.device}, weights on {self.qweight.device}")
+        if x.is_cuda and x.get_device() != _ext._CUR_DEV():
+            with torch.cuda.device(x.device):
+                return self.forward(x)
         x2 = x if (x.dim() == 2 and x.is_contiguous()) else x.reshape(-1, shape[-1]).contiguous()
         if x2.dtype != torch.float16:
             x2 = x2.half()
@@ -697,16 +812,30 @@ class W4A16Linear(nn.Module):
         if M == 0:
             return torch.empty(*shape[:-1], N, dtype=torch.float16, device=x.device)
 
-        if M <= 8:
-            launch, stream_fn, funcs, _holders, arr, h_x, h_y, h_m = self._ensure_prepared()
+        if not x.is_cuda or not load_w4_kernels(x.get_device()):
+            y = portable_linear(x2, N, self.bias_f32, torch.float16, self.workspace_mb, self._decode)
+            return y.reshape(*shape[:-1], N)
+
+        # Use the shared E2M1 Tensor Core tiles for medium MXFP4 projections.
+        # The small GEMV and chunked paths also work if that module is unavailable.
+        tc = _fp4_kernels(x.get_device()) if self.fmt == "mxfp4" and 5 <= M <= 512 else None
+        if M <= 8 or tc:
+            x2 = _ext._aligned_contig(x2, 16)
+            launch, stream_fn, funcs, _holders, arr, h_x, h_y, h_m, _m1 = self._ensure_prepared()
             y = torch.empty(shape[:-1] + (N,), dtype=torch.float16, device=x.device)
             h_x.value = x2.data_ptr()
             h_y.value = y.data_ptr()
             h_m.value = M
-            mt = 1 if M == 1 else (4 if M <= 4 else 8)
-            fn = funcs[f"w4_gemv_{self.fmt}_m{mt}"]
-            gx = (N + 7) // 8
-            rc = launch(fn, gx, 1, 1, 128, 1, 1, 0, stream_fn(0), arr, None)
+            if tc:
+                suffix, tile, width = fp4_tc_tile(M, N, K)
+                fn = tc["mxfp4_" + suffix]
+                gx = (N + width - 1) // width
+                gy = (M + tile - 1) // tile
+            else:
+                mt = 1 if M == 1 else (4 if M <= 4 else 8)
+                fn = funcs[f"w4_gemv_{self.fmt}_m{mt}"]
+                gx, gy = (N + 7) // 8, 1
+            rc = launch(fn, gx, gy, 1, 128, 1, 1, 0, stream_fn(x.get_device()), arr, None)
             if rc != 0:
                 raise RuntimeError(f"cuLaunchKernel(w4_gemv_{self.fmt}) failed: {rc}")
             return y
@@ -715,16 +844,26 @@ class W4A16Linear(nn.Module):
         gx = max(1, min((nchunk + 127) // 128, 65535))
         mn = self.mins if self.mins is not None else self.scales
 
-        def dequant_into(w16, n0, n1):
+        def dequant_into(w16, n0, n1, *, transpose=False):
             nr = n1 - n0
             mn_s = self.mins[n0:n1] if self.mins is not None else mn
-            _launch_w4(
-                f"w4_dequant_{self.fmt}",
-                (gx, min(nr, 65535), 1),
-                (128, 1, 1),
-                [self.qweight[n0:n1], self.scales[n0:n1], mn_s, w16, nr, K, self.group_size],
-                _K_DEQ,
-            )
+            if transpose:
+                _launch_w4(
+                    f"w4_dequant_{self.fmt}_t",
+                    (nr // 32, K // 64, 1),
+                    (128, 1, 1),
+                    [self.qweight[n0:n1], self.scales[n0:n1], mn_s, w16, nr, K, self.group_size],
+                    _K_DEQ,
+                )
+            else:
+                _launch_w4(
+                    f"w4_dequant_{self.fmt}",
+                    (gx, min(nr, 65535), 1),
+                    (128, 1, 1),
+                    [self.qweight[n0:n1], self.scales[n0:n1], mn_s, w16, nr, K, self.group_size],
+                    _K_DEQ,
+                )
 
-        y = chunked_linear(x2, None, N, self.bias_f32, torch.float16, self.workspace_mb, dequant_into)
+        y = chunked_linear(x2, None, N, self.bias_f32, torch.float16, self.workspace_mb,
+                           dequant_into, direct_blas=True, can_transpose=True)
         return y if x.dim() == 2 else y.reshape(*shape[:-1], N)

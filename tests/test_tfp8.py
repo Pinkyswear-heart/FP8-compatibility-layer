@@ -331,6 +331,80 @@ def test_prep_row_amax_is_block_wide():
     assert torch.equal(xs, rxs) and torch.equal(x16, rx16)
 
 
+def test_gemv_pc_single_token():
+    """Exact parity with the generic kernel, including ragged tiles and all E4M3FN codes."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    torch.manual_seed(37)
+    for n, k, bias in [(1, 32, False), (259, 544, True), (256, 4096, False), (1024, 1024, True)]:
+        lin = nn.Linear(k, n, bias=bias, device="cuda", dtype=torch.float16)
+        layer = FP8Linear.from_linear(lin, nan_check=False)
+        generic = FP8Linear.from_linear(lin, nan_check=False)
+        x = torch.randn(1, k, device="cuda", dtype=torch.float16)
+        with patch.object(_ext, "_pc_gemv", return_value=False):
+            generic(x)
+        out = x.new_empty(1, n)
+        expected = generic(x)
+        assert layer.decode_into(x, out) is out
+        assert torch.equal(out, expected)
+        fresh = layer(x)
+        assert fresh.shape == (1, n) and fresh.data_ptr() != layer(x).data_ptr()
+        assert torch.equal(fresh, expected)
+        assert torch.equal(layer(x.view(1, 1, k))[0], expected)
+        assert torch.equal(layer(x.flatten()), expected[0])
+        assert torch.equal(_ext.w8a16(x, layer.qweight, layer._lut_for(), layer.weight_scale,
+                                      layer.bias_f32, x.dtype, k), expected)
+        prep = layer._gemv_launch(x.dtype)
+        assert prep._pc is not None
+        with patch.object(prep, "_pc_fast", None), patch.object(_ext, "_empty_strided_cuda", None):
+            assert torch.equal(layer(x), expected)
+        # Stale prepared pointers after in-place storage changes must not survive.
+        layer.qweight.set_(torch.zeros_like(layer.qweight))
+        layer.weight_scale.set_(torch.ones_like(layer.weight_scale))
+        if bias:
+            layer.bias_f32.set_(torch.ones_like(layer.bias_f32))
+        assert (layer.decode_into(x, out) == int(bias)).all()
+        if n == 256:
+            layer.qweight[:, -1] = torch.arange(256, dtype=torch.uint8, device=x.device)
+            x.zero_()
+            x[0, -1] = 1
+            decoded = lut("e4m3fn", x.device)
+            # The final addition of zero follows the generic kernel's signed-zero behavior.
+            generic.load_state_dict(layer.state_dict())
+            assert _same(layer(x), generic(x))
+            assert _same(layer(x)[0], decoded + 0.)
+            # NaN weights propagate even if the input is zero.
+            x.zero_()
+            assert torch.equal(torch.isnan(layer(x)[0]), torch.isnan(decoded))
+            layer.qweight.fill_(1)
+            x.fill_(2.**-24)
+            assert (layer(x) == 2.**-21).all()
+
+
+def test_decode_into_validation_and_fallback():
+    for dev in (["cpu", "cuda"] if CUDA else ["cpu"]):
+        lin = nn.Linear(128, 128, bias=False, device=dev, dtype=torch.float16)
+        layer = FP8Linear.from_linear(lin, nan_check=True)
+        x = torch.randn(1, 128, device=dev, dtype=torch.float16)
+        out = torch.empty_like(x)
+        for bad in (x, out.float(), out[:, :64], layer.qweight.view(torch.float16)[:2].view(1, 128),
+                    torch.empty(1, 256, device=dev, dtype=x.dtype)[:, ::2]):
+            try:
+                layer.decode_into(x, bad)
+            except ValueError:
+                continue
+            raise AssertionError("decode_into accepted invalid output")
+        for _ in range(5):
+            x.normal_()
+            assert torch.equal(layer.decode_into(x, out), layer(x))
+        for fmt, group in (("e5m2", None), ("e4m3fn", 32)):
+            other = FP8Linear.from_linear(lin, fmt=fmt, group_size=group, nan_check=False)
+            assert torch.equal(other.decode_into(x, out), other(x))
+        misaligned = torch.randn(129, dtype=x.dtype, device=dev)[1:].view(1, 128)
+        assert torch.equal(layer.decode_into(misaligned, out), layer(misaligned.contiguous()))
+
+
 def test_gemv_prepared_launch_tracks_layer_state():
     """FP8Linear's cached GEMV launch (fixed argument block) must give the same bits as the
     general path, and must never keep stale pointers: replaced buffers, a CPU round trip,
@@ -512,6 +586,731 @@ def test_nan_fallback():
     f.weight_scale.fill_(1e30)                  # force fp16 overflow -> inf output
     f(torch.randn(4, 512, device="cuda"))
     assert f.fallback is not None and "non-finite" in f.fallback_reason
+
+
+@torch.no_grad()
+def test_e4m3_pair_decode_exhaustive():
+    """All two-byte combinations, including neighboring NaNs, subnormals and signed zeros."""
+    if not CUDA:
+        return
+    word = torch.arange(65536, device="cuda", dtype=torch.int32)
+    pairs = torch.stack((word & 255, word >> 8), 1).byte().view(256, 512)
+    scales = torch.ones(256, 4, dtype=torch.float32, device="cuda")
+    out = torch.empty_like(pairs, dtype=torch.float16)
+    _ext.dequant_into(out, pairs, lut(E4M3FN, "cuda"), scales, 128, "e4m3fn")
+    assert _same(out, decode(pairs, E4M3FN))
+
+
+@torch.no_grad()
+def test_e4m3_chunked_scale_rounding():
+    """Check FP32 scales and final FP16 rounding, including mixed groups in a warp."""
+    if not CUDA:
+        return
+    s = torch.tensor([1., -1., 0., -0., 2.**-32, 2.**-20, 0.1, -0.333333,
+                      255.875, 256., 1.e30, 1.e-30, math.inf, -math.inf, math.nan],
+                     device="cuda", dtype=torch.float32)
+    q = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(len(s), 3)
+    decoded = q.view(torch.float8_e4m3fn).float()
+    out = torch.empty_like(q, dtype=torch.float16)
+    for group in (16, 96, 128, q.size(1)):
+        scales = torch.stack([s.roll(i) for i in range(q.size(1) // group)], 1)
+        _ext.dequant_into(out, q, lut(E4M3FN, "cuda"), scales, group)
+        expected = (decoded * scales.repeat_interleave(group, 1)).half()
+        assert _same(out, expected), group
+
+
+@torch.no_grad()
+def test_transposed_e4m3_decode():
+    """Transpose while decoding without changing the half rounding or special values."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    for n, k in ((384, 768), (1536, 768), (2560, 1152)):
+        _check_transposed_decode(n, k)
+        with patch.object(_ext, "_transpose_launcher", return_value=None):
+            _check_transposed_decode(n, k)
+
+
+def _check_transposed_decode(n, k):
+    table = lut(E4M3FN, "cuda")
+    q = torch.arange(n * k + 1, device="cuda", dtype=torch.int32).byte()[1:].view(n, k)
+    q.add_(torch.arange(n, device="cuda", dtype=torch.int32).byte()[:, None])
+    codes = q.view(torch.float8_e4m3fn).float()
+    values = torch.tensor([1., -1., -0., 0., 0.1, -0.333333, 2.**-27, 1.e20,
+                           2.**-32, -2.**-23, 1.5 * 2.**-15, 1. + 2.**-13, 255.875, 256.,
+                           math.nan, math.inf, -math.inf], device="cuda")
+    out = torch.empty(k, n, device="cuda", dtype=torch.float16)
+    for group in (32, 96, 128, k):
+        idx = torch.arange(n * (k // group), device="cuda").view(k // group, n)
+        scale = values[idx % len(values)].t()
+        _ext.dequant_into(out, q, table, scale, group, transpose=True)
+        expected = (codes * scale.repeat_interleave(group, 1)).half()
+        assert _same(out.t(), expected), group
+    for width, group, fmt in ((n - 1, 32, "e4m3fn"), (n, 16, "e4m3fn"), (n, 128, "e5m2")):
+        s = torch.ones(width, k // group, device="cuda")
+        try:
+            _ext.dequant_into(out.new_empty(k, width), q[:width], table, s, group, fmt, transpose=True)
+        except ValueError:
+            continue
+        raise AssertionError((width, group, fmt))
+
+
+@torch.no_grad()
+def test_packed_transpose_scales_and_special_values():
+    """Exercise the packed transpose on uniform, mixed-exact and arbitrary FP32 scales."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    table = lut(E4M3FN, "cuda")
+    n, k = 1536, 4096
+    codes = torch.arange(k, device="cuda", dtype=torch.int32).byte()
+    offset = torch.arange(n, device="cuda", dtype=torch.int32).byte()
+    q = codes[None] + offset[:, None]
+    ref = q.view(torch.float8_e4m3fn).float()
+    scales = torch.empty(n + 1, device="cuda")[1:].view(n, 1)
+    storage = torch.full((n * k + 16,), 13., dtype=torch.half, device="cuda")
+    out = storage[8:-8].view(k, n)
+    values = [0., -0., 1., -2., 2.**-32, 2.**-26, 2.**-12, 255.875]
+    for nums in ([1.], [-0.], [0.1], values, values + [1.e-22, -0.3, math.inf, -math.inf, math.nan]):
+        scales[:, 0] = torch.tensor(nums, device="cuda")[offset.long() % len(nums)]
+        expected = (ref * scales).half()
+        _ext.dequant_into(out, q, table, scales, k, transpose=True)
+        assert _same(out.t(), expected)
+        with patch.object(_ext, "_transpose_launcher", return_value=None), patch.object(
+                _ext, "_launch", wraps=_ext._launch) as launch:
+            _ext.dequant_into(out, q, table, scales, k, transpose=True)
+        assert launch.call_args.args[0] == "tfp8_dequant_packed_t"
+        assert _same(out.t(), expected)
+        assert (storage[:8] == 13).all() and (storage[-8:] == 13).all()
+
+
+@torch.no_grad()
+def test_balanced_projection_width():
+    from tfp8._chunked import _balanced_width
+    assert _balanced_width(11008, 4096) == 3712
+    for cap in (2048, 2688, 4096):
+        for n in range(cap + 128, 32769, 128):
+            width = _balanced_width(n, cap)
+            assert width % 128 == 0 and 1024 <= width <= cap
+            assert math.ceil(n / width) == math.ceil(n / cap)
+
+
+@torch.no_grad()
+def test_transposed_projection_tiles_and_graph():
+    """A 4 MiB workspace holds 1024 rows. The last tile has a different leading dimension."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    from tfp8 import _blas
+    torch.manual_seed(87)
+    m, n, k = 4096, 2432, 2048
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    layer = FP8Linear.from_linear(nn.Linear(k, n, bias=False, device=x.device, dtype=x.dtype),
+                                  group_size=128, large_m_backend="chunked", workspace_mb=4,
+                                  nan_check=False)
+    with patch.object(_ext, "_is_turing", return_value=False):
+        ref = layer(x)
+    handle = _blas.current_handle(x.get_device())
+    with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as calls:
+        got = layer(x)
+    assert (got.float() - ref.float()).norm() < 0.0005 * ref.float().norm()
+    if (handle is not None and _ext._is_turing(x.get_device())
+            and torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+            and not torch.are_deterministic_algorithms_enabled()):
+        assert [tuple(call.args[0].shape) for call in calls.call_args_list] == [
+            (k, 1024), (k, 1024), (k, 384)]
+        assert all(call.kwargs.get("transpose") for call in calls.call_args_list)
+        with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as small_calls:
+            layer(x[:2048])
+        assert not any(call.kwargs.get("transpose") for call in small_calls.call_args_list)
+        with patch.object(handle, "try_mm", return_value=False):
+            retry = layer(x)
+        assert (retry.float() - ref.float()).norm() < 0.0005 * ref.float().norm()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            layer(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    layer.weight_scale[:, ::2].neg_()
+    layer.qweight[::2].zero_()
+    x.normal_()
+    graph.replay()
+    torch.testing.assert_close(out, layer(x), rtol=0, atol=0)
+    assert not layer.stats["fallback"] and not layer.stats["torch"]
+
+
+def test_fp8_panel_widths():
+    from tfp8._chunked import _panel_widths
+    for m, first in ((2048, 2048), (2560, 1536), (3072, 2048), (3584, 1024),
+                     (4096, 1536), (6144, 1024)):
+        assert _panel_widths(m, 4096, 4096, 4096, True, 68) == (first, 4096 - first)
+    assert _panel_widths(1536, 4096, 4096, 4096, True, 68) == (1280, 2816)
+    assert _panel_widths(1536, 4096, 4096, 4096, False, 68) is None
+    for n in (8192, 11008, 12288, 14336, 16384):
+        for m, first in ((1536, 1280), (2048, 2048), (2560, 1536), (3072, 2048), (3584, 1024)):
+            assert _panel_widths(m, n, 4096, 4096, True, 68) == (first, 4096 - first)
+            assert _panel_widths(m, n, 4096, 4096, True, 40) is None
+        assert _panel_widths(2048, n, 4096, 3072, True, 68) is None
+        assert _panel_widths(2048, n, 4096, 4096, False, 68) is None
+    # The generic 4-bit policy, odd row counts and small workspaces are untouched.
+    assert _panel_widths(3584, 4096, 4096, 4096, False, 68) is None
+    assert _panel_widths(3585, 4096, 4096, 4096, True, 68) is None
+    assert _panel_widths(4096, 4096, 8192, 1920, True, 68) is None
+    for n, k in ((3072, 4096), (5120, 4096), (7168, 4096), (4096, 3072),
+                 (4096, 5120), (4096, 6144), (4096, 8192)):
+        capacity = min(n, (32 << 20) // (2 * k))
+        widths = _panel_widths(4096, n, k, capacity, True, 68)
+        assert sum(widths) <= capacity and all(w >= 1024 and w % 128 == 0 for w in widths)
+
+
+@torch.no_grad()
+def test_wide_fp8_panels_graph():
+    """Reused buffers must not overwrite a panel whose GEMM is still running."""
+    if (not CUDA or not _ext._is_turing(torch.cuda.current_device())
+            or torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 68):
+        return
+    from tfp8 import _blas
+    from unittest.mock import patch
+    h = _blas.current_handle(torch.cuda.current_device())
+    if (h is None or torch.are_deterministic_algorithms_enabled()
+            or not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction):
+        return
+    torch.manual_seed(176)
+    x = torch.randn(2048, 4096, device="cuda", dtype=torch.half)
+    layer = FP8Linear.from_linear(nn.Linear(4096, 11008, bias=False, device="cuda", dtype=x.dtype),
+                                 group_size=128, nan_check=False, workspace_mb=32)
+    with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as calls:
+        layer(x)
+    panels = [args.args[0] for args in calls.call_args_list]
+    assert [w.size(1) for w in panels] == [2048, 2048, 2048, 2048, 1792, 1024]
+    assert len({w.data_ptr() for w in panels}) == 2
+    assert panels[0].untyped_storage().nbytes() == 32 << 20
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            y = layer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    x.normal_()
+    layer.weight_scale[-1024:].neg_()
+    layer.qweight[2048:3072].zero_()
+    graph.replay()
+    with patch.object(h, "decode_lane", return_value=None):
+        reference = layer(x)
+    torch.testing.assert_close(y, reference, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_overlapped_projection_updates_and_retry():
+    """Both panels see live inputs, share one allocation and rejoin the caller."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    from tfp8 import _blas
+    handle = _blas.current_handle(torch.cuda.current_device())
+    if (handle is None or torch.are_deterministic_algorithms_enabled()
+            or not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction):
+        return
+    torch.manual_seed(96)
+    n = 4096
+    x = torch.randn(n, n, device="cuda", dtype=torch.float16)
+    layer = FP8Linear.from_linear(nn.Linear(n, n, bias=False, device=x.device, dtype=x.dtype),
+                                  group_size=128, nan_check=False, workspace_mb=32)
+    with patch.object(handle, "decode_lane", return_value=None):
+        ref = layer(x)
+    with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as calls:
+        actual = layer(x)
+    left, right = [call.args[0] for call in calls.call_args_list]
+    assert left.size(1) + right.size(1) == n
+    assert left.data_ptr() + left.numel() * 2 == right.data_ptr()
+    assert left.untyped_storage().nbytes() == 32 << 20
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    for rows in (2048, 3072):
+        with patch.object(handle, "decode_lane", return_value=None):
+            serial = layer(x[:rows])
+        with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as calls:
+            split = layer(x[:rows])
+        observed = [c.args[0].size(1) for c in calls.call_args_list]
+        assert len(observed) == 2 and sum(observed) == n
+        if torch.cuda.get_device_properties(x.device).multi_processor_count == 68:
+            assert observed == [2048, 2048]
+        torch.testing.assert_close(split, serial, rtol=0, atol=0)
+    # A rejected panel must be re-decoded as a full matrix in the main stream.
+    original = handle.try_mm
+    def reject_panel(a, weight, dst, **kw):
+        return dst.size(1) == n and original(a, weight, dst, **kw)
+    with patch.object(handle, "try_mm", side_effect=reject_panel):
+        torch.testing.assert_close(layer(x), ref, rtol=0, atol=0)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    layer.weight_scale[::2].neg_()
+    layer.qweight[-128:].zero_()
+    x.normal_()
+    graph.replay()
+    with patch.object(handle, "decode_lane", return_value=None):
+        expected = layer(x)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_overlapped_projection_reuses_panels_and_tail():
+    """Check buffer reuse and event ordering across a short final panel."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    from tfp8 import _blas
+    handle = _blas.current_handle(torch.cuda.current_device())
+    if (handle is None or torch.are_deterministic_algorithms_enabled()
+            or not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction):
+        return
+    torch.manual_seed(97)
+    m, n, k = 4096, 8320, 4096
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    layer = FP8Linear.from_linear(nn.Linear(k, n, bias=False, device=x.device, dtype=x.dtype),
+                                  group_size=128, nan_check=False, workspace_mb=32)
+    with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as calls:
+        actual = layer(x)
+    panels = [call.args[0] for call in calls.call_args_list]
+    assert [p.size(1) for p in panels] == [1536, 2560, 1536, 1664, 1024]
+    assert len({p.data_ptr() for p in panels}) == 2
+    assert len({p.untyped_storage().data_ptr() for p in panels}) == 1
+    with patch.object(handle, "decode_lane", return_value=None):
+        expected = layer(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    layer.qweight[-128:].zero_()
+    layer.weight_scale[::3].neg_()
+    x.normal_()
+    graph.replay()
+    with patch.object(handle, "decode_lane", return_value=None):
+        expected = layer(x)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_chunked_strict_half_projection():
+    """A tail tile has a strided output. Partial reductions must not overflow FP16."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    from tfp8 import _blas
+    torch.manual_seed(66)
+    m, n, k = 1024, 641, 1024
+    lin = nn.Linear(k, n, bias=False, device="cuda", dtype=torch.float16)
+    layer = FP8Linear.from_linear(lin, group_size=128, nan_check=False,
+                                  workspace_mb=1, large_m_backend="chunked")
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    policy = torch.backends.cuda.matmul
+    flags = (policy.allow_fp16_reduced_precision_reduction, getattr(policy, "allow_fp16_accumulation", None))
+    with patch.object(_blas, "current_handle", return_value=None):
+        ref = layer(x)
+    with patch.object(_ext, "dequant_into", wraps=_ext.dequant_into) as deq:
+        y = layer(x)
+    assert (y.float() - ref.float()).norm() < 0.0005 * ref.float().norm()
+    handle = _blas.current_handle(x.get_device())
+    if handle is not None and not torch.are_deterministic_algorithms_enabled():
+        assert [call.args[0].size(0) for call in deq.call_args_list] == [512, 129]
+        if flags[0]:
+            # Simulate a device with no zero-workspace algorithm for the tail.
+            with patch.object(handle, "try_mm", side_effect=[True, False]) as attempt:
+                retry = layer(x)
+            assert attempt.call_count == 2
+            torch.testing.assert_close(retry, ref, rtol=0, atol=0)
+    assert (policy.allow_fp16_reduced_precision_reduction, getattr(policy, "allow_fp16_accumulation", None)) == flags
+    layer.weight_scale.fill_(1)
+    layer.qweight[:, :k//2].fill_(0x38)  # +1
+    layer.qweight[:, k//2:].fill_(0xb8)  # -1
+    x.fill_(256.)
+    assert torch.equal(layer(x), torch.zeros_like(y))
+    assert not (layer.stats["fallback"] or layer.stats["torch"])
+
+
+@torch.no_grad()
+def test_chunked_projection_stream_and_graph():
+    if not CUDA:
+        return
+    torch.manual_seed(67)
+    x = torch.randn(1024, 1024, device="cuda", dtype=torch.float16)
+    lin = nn.Linear(1024, 1536, bias=False, device="cuda", dtype=x.dtype)
+    layer = FP8Linear.from_linear(lin, workspace_mb=1, nan_check=False)
+    layer(x)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            layer(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    x.normal_()
+    graph.replay()
+    torch.testing.assert_close(out, layer(x), rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_gemv_two_token_reuse():
+    """The pair kernel must match two independent dot products including NaNs."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    torch.manual_seed(93)
+    for k, n, g, bias in ((32, 1, 32, False), (544, 259, 544, True),
+                          (640, 257, 128, False), (4096, 512, 128, True),
+                          (544, 259, 32, True), (768, 129, 96, False),
+                          (1152, 513, 64, True), (4096, 512, 256, False)):
+        src = nn.Linear(k, n, bias=bias, device="cuda", dtype=torch.float16)
+        layer = FP8Linear.from_linear(src, group_size=g, nan_check=False)
+        layer.weight_scale[:, ::2].neg_()
+        if n > 1:
+            layer.qweight[0, -1] = 0x7f
+            layer.qweight[1, 1] = 0xff
+        x = torch.randn(2, k, device="cuda", dtype=torch.float16)
+        args = (layer.qweight, layer._lut_for(), layer.weight_scale, layer.bias_f32, x.dtype, g)
+        with patch.object(_ext, "_pc_gemv", return_value=False):
+            ref = _ext.w8a16(x, *args)
+        assert _same(layer(x), ref)
+        assert _same(layer(x.view(1, 2, k))[0], ref)
+        with patch.object(layer._gemv_launch(x.dtype), "_batch_fast", None):
+            assert _same(layer(x), ref)
+        assert _same(_ext.w8a16(x, *args), ref)
+        assert _same(torch.cat([layer(x[:1]), layer(x[1:])]), ref)
+        with patch.object(layer._gemv_launch(x.dtype), "_pc_fast", None):
+            assert _same(layer.decode_into(x[:1], torch.empty_like(ref[:1])), ref[:1])
+        if n > 1:
+            assert torch.isnan(ref[:, :2]).all() and torch.isfinite(ref[:, 2:]).all()
+
+
+@torch.no_grad()
+def test_grouped_tensor_core_decode():
+    """Compare both fixed G=128 variants to the generic TC16 path."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    torch.manual_seed(164)
+    for n, k in ((1024, 1152), (1056, 2048), (4096, 4096), (1024, 8192)):
+        layer = FP8Linear.from_linear(
+            nn.Linear(k, n, bias=True, device="cuda", dtype=torch.float16),
+            group_size=128, nan_check=False)
+        x = torch.randn(16, k, device="cuda", dtype=torch.float16)
+        layer.weight_scale[::3, 1::2].mul_(-2.)
+        layer.weight_scale[::5, 0].mul_(2.**-21)
+        layer.weight_scale[2].zero_()
+        layer.qweight[0, -1] = 0xff
+        args = (layer.qweight, layer._lut_for(), layer.weight_scale, layer.bias_f32, x.dtype, 128)
+        for m in (4, 5, 8, 9, 16):
+            with patch.object(_ext, "_grouped_tc", return_value=False):
+                ref = _ext.w8a16(x[:m], *args)
+            assert torch.isnan(ref[:, 0]).all() and torch.isfinite(ref[:, 1:]).all()
+            assert _same(layer(x[:m]), ref), (m, n, k)
+            assert _same(_ext.w8a16(x[:m], *args), ref), (m, n, k)
+            prepared = layer._gemv_launch(x.dtype)
+            if m <= 8 or k < 8192:
+                assert m < len(prepared.fn_by_m)
+                with patch.object(prepared, "_batch_fast", None), patch.object(
+                        _ext, "w8a16", side_effect=AssertionError("prepared launch bypassed")):
+                    assert _same(layer(x[:m]), ref)
+            else:
+                assert m >= len(prepared.fn_by_m)  # split K needs a partials buffer
+
+
+@torch.no_grad()
+def test_decode_into_batches():
+    from unittest.mock import patch
+    for dev in (["cpu", "cuda"] if CUDA else ["cpu"]):
+        k = 1024 if dev == "cuda" else 128
+        layer = FP8Linear.from_linear(nn.Linear(k, k, device=dev, dtype=torch.float16),
+                                      group_size=64, nan_check=False)
+        x = torch.randn(129, k, device=dev, dtype=torch.float16)
+        storage = x.new_full((32*k+2,), 77)
+        out = storage[1:-1].view(32, k)
+        for m in (2, 3, 8, 9, 16, 17, 32):
+            inp, dst = x[:m], out[:m]
+            ref = layer(inp)
+            version = dst._version
+            assert layer.decode_into(inp, dst) is dst
+            assert dst._version > version and torch.equal(ref, dst)
+            assert storage[0] == 77 and storage[-1] == 77
+            if dev == "cuda":
+                launch = layer._gemv_launch(x.dtype)
+                if launch is not None and m < len(launch.fn_by_m):
+                    alternate = layer(-inp)
+                    with patch.object(launch, "_batch_fast", None), patch.object(
+                            layer, "forward", side_effect=AssertionError("unexpected fallback")):
+                        assert torch.equal(layer.decode_into(-inp, dst), alternate)
+        for inp, dst in ((x, x.clone()), (x[:2], out[:1]), (x[:2], x[:2]), (x[:0], out[:0]),
+                         (x[0], out[:1]), (x[:2], out[:2].requires_grad_())):
+            try:
+                layer.decode_into(inp, dst)
+            except ValueError:
+                continue
+            raise AssertionError("invalid batch or output accepted")
+        layer.large_m, layer.large_m_backend = 9, "chunked"
+        assert torch.equal(layer.decode_into(x[:17], out[:17]), layer(x[:17]))
+        if dev == "cuda":
+            assert layer.stats["chunked"] >= 2
+
+
+@torch.no_grad()
+def test_prepared_decode_pipeline_and_graph():
+    """Keep split K, mixed groups, bias, alignment and explicit chunking intact."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    torch.manual_seed(167)
+    for n, k, group, last in ((2048, 4096, 64, 64), (4096, 2048, 128, 128),
+                              (4096, 2048, 2048, 128), (4096, 2048, 256, 128),
+                              (2048, 4096, 512, 32), (2048, 8192, 128, 16)):
+        layer = FP8Linear.from_linear(
+            nn.Linear(k, n, bias=True, device="cuda", dtype=torch.half),
+            group_size=group, nan_check=False)
+        x = torch.randn(128, k, device="cuda", dtype=torch.half)
+        launch = layer._gemv_launch(x.dtype)
+        assert len(launch.fn_by_m) == last + 1
+        args = (layer.qweight, layer._lut_for(), layer.weight_scale, layer.bias_f32, x.dtype, group)
+        layer.weight_scale[::5, ::2].neg_()
+        layer.qweight[3, -1] = 0xff
+        dst = x.new_empty(128*n+1)[1:].view(128, n)
+        for m in (17, 32, 33, 63, 64, 65, 97, 128):
+            with patch.object(_ext, "_narrow_pc", return_value=False):
+                expected = _ext.w8a16(x[:m], *args)
+            assert _same(layer(x[:m].view(1, m, k))[0], expected)
+            assert _same(layer.decode_into(x[:m], dst[:m]), expected)
+            if m <= last:
+                with patch.object(launch, "_batch_fast", None), patch.object(
+                        _ext, "w8a16", side_effect=AssertionError("prepared launch bypassed")):
+                    assert _same(layer.decode_into(x[:m], dst[:m]), expected)
+        if last == 128:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    layer.decode_into(x, dst)
+            torch.cuda.current_stream().wait_stream(stream)
+            layer.qweight[3].zero_()
+            layer.weight_scale[::2].neg_()
+            x.normal_()
+            graph.replay()
+            assert _same(dst, _ext.w8a16(x, *args))
+            layer.large_m, layer.large_m_backend = 64, "chunked"
+            assert _same(layer.decode_into(x, dst), layer(x))
+            assert layer.stats["chunked"] == 2
+
+
+@torch.no_grad()
+def test_prepared_decode_through_32_rows():
+    """Check general groups, partial warps, split-K cutoffs and both launchers."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    torch.manual_seed(165)
+    for n, k, group, last in ((1024, 1152, 32, 32), (1056, 1152, 96, 32),
+                              (4096, 4096, 128, 128), (1056, 1152, 128, 32), (2048, 2048, 256, 32),
+                              (1057, 2048, 2048, 32), (1024, 8192, 64, 8),
+                              (2048, 8192, 128, 16), (4128, 8192, 64, 32)):
+        layer = FP8Linear.from_linear(
+            nn.Linear(k, n, bias=True, device="cuda", dtype=torch.float16),
+            group_size=group, nan_check=False)
+        layer.weight_scale[::3, ::2].neg_()
+        layer.weight_scale[::7, 0].mul_(2.**-20)
+        layer.weight_scale[2].zero_()
+        layer.qweight[0, -1] = 0x7f
+        layer.qweight[1, 1] = 0xff
+        x = torch.randn(32, k, device="cuda", dtype=torch.float16)
+        args = (layer.qweight, layer._lut_for(), layer.weight_scale, layer.bias_f32, x.dtype, group)
+        prepared = layer._gemv_launch(x.dtype)
+        assert len(prepared.fn_by_m) == last + 1
+        for m in (3, 8, 9, 16, 17, 24, 31, 32):
+            with patch.object(_ext, "_grouped_tc", return_value=False):
+                ref = _ext.w8a16(x[:m], *args)
+            assert torch.isnan(ref[:, :2]).all() and torch.isfinite(ref[:, 2:]).all()
+            assert _same(_ext.w8a16(x[:m], *args), ref), (m, n, k, group)
+            assert _same(layer(x[:m].view(1, m, k))[0], ref), (m, n, k, group)
+            if m <= last:
+                with patch.object(prepared, "_batch_fast", None), patch.object(
+                        _ext, "w8a16", side_effect=AssertionError("prepared launch bypassed")):
+                    assert _same(layer(x[:m]), ref)
+        layer.large_m, layer.large_m_backend = 9, "chunked"
+        layer(x[:17])
+        assert layer.stats["chunked"] == 1
+
+
+@torch.no_grad()
+def test_gemv_short_batch_dispatch():
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    torch.manual_seed(95)
+    for n, g in ((123, 128), (259, 128), (512, 640)):
+        src = nn.Linear(640, n, bias=True, device="cuda", dtype=torch.float16)
+        layer = FP8Linear.from_linear(src, group_size=g, nan_check=False)
+        x = torch.randn(8, 640, device="cuda", dtype=torch.float16)
+        for m in range(2, 9):
+            ref = _ext.w8a16(x[:m], layer.qweight, layer._lut_for(), layer.weight_scale,
+                             layer.bias_f32, x.dtype, g)
+            assert _same(layer(x[:m]), ref)
+            with patch.object(layer._gemv_launch(x.dtype), "_batch_fast", None):
+                assert _same(layer(x[:m]), ref)
+            if m == 3 and g == 128 and n >= 256 and _ext._is_turing(x.get_device()):
+                assert _same(ref, torch.cat([layer(row[None]) for row in x[:m]]))
+
+
+@torch.no_grad()
+def test_gemv_group128_single_token():
+    """Keep the original dot order, apply each group scale, and handle a short final warp."""
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    torch.manual_seed(51)
+    for k, n in ((384, 5), (640, 257), (4096, 512)):
+        src = nn.Linear(k, n, bias=True, device="cuda", dtype=torch.float16)
+        layer = FP8Linear.from_linear(src, group_size=128, nan_check=False)
+        ref = FP8Linear.from_linear(src, group_size=128, nan_check=False)
+        x = torch.randn(1, k, device="cuda", dtype=torch.float16)
+        layer.weight_scale[:, ::2].mul_(-2.)
+        layer.qweight[0, -1] = 0x7f
+        layer.qweight[1, 1] = 0xff
+        ref.load_state_dict(layer.state_dict())
+        with patch.object(_ext, "_pc_gemv", return_value=False):
+            expected = ref(x)
+        out = x.new_empty(1, n)
+        assert layer.decode_into(x, out) is out and _same(out, expected)
+        assert torch.isnan(out[0, :2]).all() and torch.isfinite(out[0, 2:]).all()
+        prepared = layer._gemv_launch(x.dtype)
+        assert prepared._pc_name == "tfp8_gemv_g128_f16"
+        with patch.object(prepared, "_pc_fast", None):
+            assert _same(layer(x), expected)
+        assert _same(_ext.w8a16(x, layer.qweight, layer._lut_for(), layer.weight_scale,
+                                layer.bias_f32, x.dtype, 128), expected)
+        x.zero_()
+        assert _same(layer(x), ref(x))
+
+
+@torch.no_grad()
+def test_warp64_full_tiles_and_graph():
+    """Verify both warp layouts, group-scale broadcasting and unaligned input copies."""
+    assert _ext._warp64_tile(256, 4096, 2048, 2048) == 128
+    assert _ext._warp64_tile(512, 4096, 2048, 128) == 256
+    assert not _ext._warp64_tile(513, 4096, 2048, 128)
+    assert not _ext._warp64_tile(512, 4097, 2048, 128)
+    assert not _ext._warp64_tile(512, 4096, 2080, 2080)
+    assert not _ext._warp64_tile(512, 4096, 2048, 64)
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    torch.manual_seed(166)
+    k = 2048
+    for m, n in ((512, 2048), (512, 4096), (768, 4096)):
+        x = torch.randn(m * k + 1, dtype=torch.float16, device="cuda")[1:].view(m, k)
+        for g in (k, 128):
+            layer = FP8Linear.from_linear(
+                nn.Linear(k, n, bias=False, device=x.device, dtype=x.dtype),
+                group_size=g, nan_check=False, large_m_backend="fused")
+            layer.weight_scale[::3].neg_()
+            layer.weight_scale[2].zero_()
+            layer.weight_scale[3::8, ::2].mul_(2.**-18)
+            layer.qweight[0, -1] = 0x7f
+            layer.qweight[1, 0] = 0xff
+            with patch.object(_ext, "_warp64_tile", return_value=0):
+                ref = layer(x)
+            assert torch.isnan(ref[:, :2]).all() and torch.isfinite(ref[:, 2:]).all()
+            with patch.object(_ext, "_launch", wraps=_ext._launch) as launch:
+                actual = layer(x)
+            assert launch.call_args.args[0].startswith("tfp8_warp64_")
+            assert _same(actual, ref), (m, n, g)
+    x = x.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        layer(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out = layer(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    x.normal_()
+    layer.qweight[:2].zero_()
+    layer.weight_scale[:, 1::2].neg_()
+    graph.replay()
+    with patch.object(_ext, "_warp64_tile", return_value=0):
+        assert _same(out, layer(x))
+
+
+@torch.no_grad()
+def test_grouped_warp64_register_tiles():
+    """Variable scales use the same normalization and reduction as the general GEMM."""
+    if not CUDA or not _ext._is_turing(torch.cuda.current_device()):
+        return
+    from unittest.mock import patch
+    torch.manual_seed(168)
+    n = k = 4096
+    x = torch.randn(512, k, device="cuda", dtype=torch.half)
+    src = nn.Linear(k, n, bias=False, device="cuda", dtype=x.dtype)
+    for g in (32, 64, 128, 256):
+        layer = FP8Linear.from_linear(src, group_size=g, nan_check=False, large_m_backend="fused")
+        layer.weight_scale[::5, 1::2].mul_(-0.75)
+        layer.weight_scale[1::7, ::3].mul_(2.**-24)
+        layer.weight_scale[2].zero_()
+        layer.qweight[0, -1] = 0xff
+        for m in (256, 384, 512):
+            with patch.object(_ext, "_warp64_tile", return_value=0):
+                expected = layer(x[:m])
+            with patch.object(_ext, "_launch", wraps=_ext._launch) as launch:
+                actual = layer(x[:m])
+            assert launch.call_args.args[0].startswith("tfp8_warp64_")
+            assert _same(actual, expected), (m, g)
+    assert not _ext._warp64_tile(512, n, k, 96)
+
+
+@torch.no_grad()
+def test_fp8_register_pipeline():
+    """Check both tile sizes against decoded weights, including tails and signed scales."""
+    assert not _ext._pipe_tile(128, 4097, 4096, 128)
+    assert not _ext._pipe_tile(128, 4096, 4128, 4128)
+    assert not _ext._pipe_tile(128, 4096, 4224, 96)
+    assert not _ext._pipe_tile(256, 8192, 4096, 64)
+    if not CUDA:
+        return
+    from unittest.mock import patch
+    torch.manual_seed(52)
+    n, k = 4096, 2048
+    src = nn.Linear(k, n, bias=True, device="cuda", dtype=torch.float16)
+    for g in (k, 128, 32, 64, 256):
+        layer = FP8Linear.from_linear(src, group_size=g, nan_check=False, large_m_backend="fused")
+        layer.weight_scale[::3].neg_()
+        layer.weight_scale[1].zero_()
+        if g != k:
+            layer.weight_scale[:, 1::2].mul_(2.**-16)
+            layer.weight_scale[2::4, -1].mul_(2.**18)
+        decoded = layer.dequantized_weight().double()
+        for m, tile in ((49, 64), (99, 128)):
+            assert _ext._pipe_tile(m, n, k, g) == tile
+            x = torch.randn(m * k + 1, dtype=torch.float16, device="cuda")[1:].view(m, k)
+            with patch.object(_ext, "_is_turing", return_value=True):
+                got = layer(x).double()
+            expected = x.double() @ decoded.t() + layer.bias_f32.double()
+            tol = 2.**-11 * expected.abs() + 1.e-4 * expected.abs().max() + 1.e-6
+            assert ((got - expected).abs() <= tol).all(), (m, g)
+        assert not layer.stats["fallback"] and not layer.stats["torch"]
 
 
 def test_gpu_decode_all_256_codes():

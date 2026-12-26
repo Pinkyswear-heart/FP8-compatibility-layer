@@ -453,7 +453,7 @@ def _np_rgb_to_pixmap(arr: np.ndarray, target_size: int = 210) -> QtGui.QPixmap:
 class PrecisionSwitcherWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Turing FP8 / NVFP4 精度切换与实测控制台")
+        self.setWindowTitle("NVIDIA FP8 / NVFP4 精度切换与实测控制台")
         self.resize(1260, 860)
         self.cfg = rt.load_config()
         self._worker: GpuWorker | None = None
@@ -485,7 +485,7 @@ class PrecisionSwitcherWindow(QtWidgets.QMainWindow):
 
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(2)
-        lbl_t = QtWidgets.QLabel("Turing FP8 / NVFP4 精度切换控制台")
+        lbl_t = QtWidgets.QLabel("NVIDIA FP8 / NVFP4 精度切换控制台")
         lbl_t.setObjectName("TitleLabel")
         self.lbl_gpu = QtWidgets.QLabel("正在检测 GPU...")
         self.lbl_gpu.setObjectName("SubLabel")
@@ -540,7 +540,7 @@ class PrecisionSwitcherWindow(QtWidgets.QMainWindow):
             "高精度原生格式 (5 种 ML 格式)",
             "点击切换",
             "16–32 b/w · 基准与大动态范围对照",
-            "含 FP16 / BF16 / TBF16 (Turing 4× 缩放加速) / FP32 / TF32。",
+            "含 FP16 / BF16 / TBF16 (逐行缩放 FP16) / FP32 / TF32。",
             "#f59e0b",
         )
         for card in (self.card_fp8, self.card_nvfp4, self.card_fp16):
@@ -1174,11 +1174,11 @@ class PrecisionSwitcherWindow(QtWidgets.QMainWindow):
             n_idx = self.cmb_native_fmt.findData(self.cfg.native_fmt)
             self.cmb_native_fmt.setCurrentIndex(n_idx if n_idx >= 0 else 0)
             native_notes = {
-                "fp16": "IEEE FP16 (1s5e10m, 范围 ±65504)：RTX 2080 Ti (sm_75) Tensor Core 原生最快精度 (~75 TFLOPS 实测)，小模型和基准对比首选。",
-                "bf16": "Brain Float16 (1s8e7m, 范围 ±3.4e38)：Llama/Qwen/FLUX 现代标准。注：Turing sm_75 无原生 BF16 Tensor Core，速度较 FP16 慢 ~4–5×；如需速度请选下方 TBF16！",
-                "tbf16": "Turing-BF16（本项目行级 2 的幂缩放 FP16）：同时拥有 BF16 的 ±3.4e38 防溢出动态范围 + FP16 的 10-bit 尾数精度，并跑满 Turing FP16 Tensor Core（较原生 BF16 快 4–5×）。",
+                "fp16": "IEEE FP16，范围 ±65504，性能随显卡变化。",
+                "bf16": "Brain Float16，范围约 ±3.4e38。较早的架构可能使用软件模拟。",
+                "tbf16": "使用逐行的 2 的幂缩放扩展 FP16 动态范围。",
                 "fp32": "IEEE FP32 (1s8e23m, 32-bit 单精度)：零量化误差的黄金参考基准（显存 2× FP16，速度约 14 TFLOPS）。",
-                "tf32": "TensorFloat-32 (1s8e10m 策略)：启用 PyTorch allow_tf32=True；在 RTX 30/40/50 系 (Ampere+) 自动硬件加速，在当前 Turing sm_75 上自动无缝兼容为 IEEE FP32。",
+                "tf32": "TensorFloat-32 策略，Ampere 及更新架构可加速，较早架构使用 FP32。",
             }
             self.lbl_native_note.setText(native_notes.get(self.cfg.native_fmt, ""))
 
@@ -1263,6 +1263,8 @@ class PrecisionSwitcherWindow(QtWidgets.QMainWindow):
             self.pb_vram.setValue(0)
             return
         k_state = "NVFP4 核已编译" if info["nvfp4_compiled"] else "NVFP4 核按需编译"
+        if info["portable"]:
+            k_state = "PyTorch 分块兼容模式"
         self.lbl_gpu.setText(f"{info['name']}  ·  {info['arch']} ({info['sm_count']} SMs)  ·  {k_state}")
         used, total, free = info["used_gb"], info["total_gb"], info["free_gb"]
         self.lbl_vram.setText(f"显存已用 {used:.2f} / {total:.2f} GiB  (空闲 {free:.2f} GiB · Torch 分配 {info['torch_alloc_mb']:.0f} MB)")
@@ -1584,7 +1586,7 @@ class PrecisionSwitcherWindow(QtWidgets.QMainWindow):
                 self.tbl_kernels.setItem(row, c, it)
         self.txt_audit_log.setPlainText("\n".join(r["logs"]))
         if r["all_passed"]:
-            self.lbl_audit_badge.setText("✓ 全部通过 (0 溢出)")
+            self.lbl_audit_badge.setText("✓ 数值检查通过" if r["all_zero_spill"] is None else "✓ 全部通过 (0 溢出)")
             self.lbl_audit_badge.setStyleSheet("color:#34d399; font-weight:700;")
         else:
             self.lbl_audit_badge.setText("✗ 存在异常")
