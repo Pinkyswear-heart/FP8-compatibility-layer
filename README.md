@@ -404,6 +404,7 @@ Turing / Ampere 的 Tensor Core 硬件只认 FP16/BF16，不原生执行 FP8/FP4
 
 ## 贡献者
 
+- **Google Antigravity（Gemini）** 协助完成 Turing FP8/4-bit 融合与分块核函数、多精度运行时、真实画图测试、PySide6 控制台、冻结底座 QLoRA `dX` 反传封装及多架构回归验证。
 - **OpenAI Codex** 协助优化 FP8 矩阵乘与权重解码内核，并在 RTX 2080 Ti 上进行性能测试和正确性验证。
 
 ## 许可证
