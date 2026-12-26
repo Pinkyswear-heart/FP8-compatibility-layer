@@ -14,7 +14,13 @@ import torch
 import torch.nn as nn
 
 from . import _ext
-from ._chunked import chunked_linear, portable_linear
+from ._chunked import (
+    chunked_backward_dx,
+    chunked_linear,
+    frozen_linear_apply,
+    portable_backward_dx,
+    portable_linear,
+)
 from .formats import get_format, lut
 from .quantize import activation_to_fp16, dequantize_weight, quantize_weight
 
@@ -196,6 +202,47 @@ class FP8Linear(nn.Module):
                               self.out_dtype, self.workspace_mb, dequant_into,
                               direct_blas=True, can_transpose=self.fmt == "e4m3fn", fp8_panels=True)
 
+    @torch.no_grad()
+    def _backward_dx(self, grad_output, x_shape, x_dtype):
+        """Compute input gradient dX = grad_output @ W for frozen-weight QLoRA / LoRA training."""
+        if grad_output.device != self.qweight.device:
+            raise RuntimeError(
+                f"Expected grad_output on {self.qweight.device}, got {grad_output.device}"
+            )
+        if grad_output.is_cuda and grad_output.get_device() != _ext._CUR_DEV():
+            with torch.cuda.device(grad_output.device):
+                return self._backward_dx(grad_output, x_shape, x_dtype)
+        dy2 = grad_output if grad_output.dim() == 2 else grad_output.reshape(-1, self.out_features)
+        if not dy2.is_contiguous():
+            dy2 = dy2.contiguous()
+        if dy2.shape[0] == 0:
+            return torch.empty(x_shape, dtype=x_dtype, device=grad_output.device)
+        if self.fallback is not None:
+            dx = torch.mm(dy2.float(), self.fallback.lin.weight).to(x_dtype)
+            return dx if len(x_shape) == 2 else dx.reshape(x_shape)
+        if not dy2.is_cuda or not self._ensure_kernels_ok():
+            def decode(start, end):
+                return dequantize_weight(self.qweight[start:end], self.weight_scale[start:end],
+                                         self.fmt, self.group_size)
+            dx = portable_backward_dx(dy2, self.in_features, x_dtype, self.workspace_mb, decode)
+            return dx if len(x_shape) == 2 else dx.reshape(x_shape)
+        if dy2.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            dy2 = dy2.float()
+        dy16, dys = _ext._prepare_for_gemm(dy2)
+        lut16 = self._lut_for()
+        qw = _ext._aligned_contig(self.qweight, 16)
+        wsc = _ext._aligned_contig(self.weight_scale, 0)
+
+        def dequant_into(w16, n0, n1):
+            if n0 == 0 and n1 == self.out_features:
+                _ext.dequant_into(w16, qw, lut16, wsc, self.group_size, self.fmt)
+            else:
+                _ext.dequant_into(w16, qw[n0:n1], lut16, wsc[n0:n1], self.group_size, self.fmt)
+
+        dx = chunked_backward_dx(dy16, dys, self.in_features, x_dtype, self.workspace_mb,
+                                 dequant_into, direct_blas=True)
+        return dx if len(x_shape) == 2 else dx.reshape(x_shape)
+
     def _gemv_launch(self, x_dtype):
         """Prepared GEMV launch for this layer, or None when the fast path does not apply.
 
@@ -284,6 +331,8 @@ class FP8Linear(nn.Module):
         return rows > 512
 
     def forward(self, x):
+        if x.requires_grad and torch.is_grad_enabled():
+            return frozen_linear_apply(x, self)
         # Prepared decode path (up to 128 rows, contiguous 16B-aligned CUDA input, past the first
         # NaN-checked calls): the GEMV kernel only needs x's data pointer and M, so an [B, T, K]
         # input is neither reshaped in nor out -- each torch reshape costs ~4-5 us on this path,
@@ -366,6 +415,7 @@ class FP8Linear(nn.Module):
         lin.weight.data.copy_(self.dequantized_weight())
         if self.bias_f32 is not None:
             lin.bias.data.copy_(self.bias_f32)
+        lin.requires_grad_(False)
         self._gemv.clear()
         self.fallback = _CastLinear(lin, self.out_dtype)
         self.fallback_reason = reason

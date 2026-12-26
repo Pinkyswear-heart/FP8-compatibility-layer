@@ -16,6 +16,7 @@ import torch
 _tls = threading.local()
 _PTR = ct.c_void_p
 _INT = ct.c_int
+_CUDA_R_32F = 0
 _CUDA_R_16F = 2
 _CUBLAS_COMPUTE_32F = 68
 _CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION = 16
@@ -94,6 +95,34 @@ class _Handle:
             return False
         if rc:
             raise RuntimeError(f"cuBLAS FP8 projection failed (status {rc}, M={m}, N={n}, K={k})")
+        return True
+
+    def try_mm_dx(self, dy, weight, dst, *, alpha=1.0, beta=0.0):
+        # Row-major dst = alpha * (dy @ W) + beta * dst
+        # is column-major dst.T = alpha * (W.T @ dy.T) + beta * dst.T,
+        # where W [n,k] is already column-major [k,n] (NN layout, no transpose).
+        if dy.stride(1) != 1 or weight.stride(1) != 1 or dst.stride(1) != 1:
+            return False
+        if dst.dtype == torch.float16:
+            dst_type = _CUDA_R_16F
+        elif dst.dtype == torch.float32:
+            dst_type = _CUDA_R_32F
+        else:
+            return False
+        m, n = dy.shape
+        k = weight.shape[1]
+        a_ptr = _ONE if alpha == 1.0 else ct.byref(ct.c_float(alpha))
+        b_ptr = _ZERO if beta == 0.0 else (_ONE if beta == 1.0 else ct.byref(ct.c_float(beta)))
+        rc = self.lib.cublasGemmEx(
+            self.ptr, 0, 0, k, m, n, a_ptr,
+            weight.data_ptr(), _CUDA_R_16F, weight.stride(0),
+            dy.data_ptr(), _CUDA_R_16F, dy.stride(0), b_ptr,
+            dst.data_ptr(), dst_type, dst.stride(0),
+            _CUBLAS_COMPUTE_32F, _CUBLAS_GEMM_DEFAULT)
+        if rc == _CUBLAS_STATUS_NOT_SUPPORTED:
+            return False
+        if rc:
+            raise RuntimeError(f"cuBLAS dX backward failed (status {rc}, M={m}, N={n}, K={k})")
         return True
 
 

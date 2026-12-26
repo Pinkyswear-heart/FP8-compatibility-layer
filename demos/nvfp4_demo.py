@@ -37,7 +37,14 @@ import torch.nn.functional as F
 
 import tfp8
 from tfp8 import _ext
-from tfp8._chunked import chunked_linear, codebook, portable_linear
+from tfp8._chunked import (
+    chunked_backward_dx,
+    chunked_linear,
+    codebook,
+    frozen_linear_apply,
+    portable_backward_dx,
+    portable_linear,
+)
 from tfp8.formats import E4M3FN, decode as decode_fp8, encode as encode_fp8
 from tfp8.linear import FP8Linear
 
@@ -889,7 +896,39 @@ class NVFP4Linear(nn.Module):
                               holders[0], holders[4], holders[6], m1_info)
         return self._prepared
 
+    @torch.no_grad()
+    def _backward_dx(self, grad_output: torch.Tensor, x_shape, x_dtype) -> torch.Tensor:
+        """Compute input gradient dX = grad_output @ W for frozen-weight NVFP4 QLoRA training."""
+        if grad_output.device != self.qweight.device:
+            raise ValueError(f"grad_output on {grad_output.device}, weights on {self.qweight.device}")
+        if grad_output.is_cuda and grad_output.get_device() != _ext._CUR_DEV():
+            with torch.cuda.device(grad_output.device):
+                return self._backward_dx(grad_output, x_shape, x_dtype)
+        dy2 = grad_output if (grad_output.dim() == 2 and grad_output.is_contiguous()) else grad_output.reshape(-1, self.out_features).contiguous()
+        if dy2.shape[0] == 0:
+            return torch.empty(x_shape, dtype=x_dtype, device=grad_output.device)
+        if not dy2.is_cuda or not _load_kernels(dy2.get_device()):
+            dx = portable_backward_dx(dy2, self.in_features, x_dtype, self.workspace_mb, self._decode)
+            return dx if len(x_shape) == 2 else dx.reshape(x_shape)
+        if dy2.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            dy2 = dy2.float()
+        dy16, dys = _ext._prepare_for_gemm(dy2)
+        K = self.in_features
+        nblk = K >> 4
+        gx = max(1, min((nblk + 127) // 128, 65535))
+
+        def dequant_into(w16, n0, n1):
+            nr = n1 - n0
+            _launch_fp4("nvfp4_dequant_f16", (gx, min(nr, 65535), 1), (128, 1, 1),
+                        [self.qweight[n0:n1], self.block_scale[n0:n1], w16, nr, K], _K_DEQ)
+
+        dx = chunked_backward_dx(dy16, dys, K, x_dtype, self.workspace_mb,
+                                 dequant_into, direct_blas=True, alpha=self.s_global)
+        return dx if len(x_shape) == 2 else dx.reshape(x_shape)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.requires_grad and torch.is_grad_enabled():
+            return frozen_linear_apply(x, self)
         p = self._prepared
         if (p is not None and x.is_cuda and x.dtype is _ext._F16 and x.is_contiguous()
                 and not (x.data_ptr() & 15) and x.numel() == self.in_features

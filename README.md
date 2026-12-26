@@ -26,7 +26,7 @@ PyTorch 兼容路径支持 FP8、NVFP4、MXFP4、NF4 和两种 INT4。它按块�
 - **真实场景 AI 画图引擎（文生图 / 图生图）**（[image_scenarios.py](image_scenarios.py)）：支持本地 `.safetensors` / Diffusers 预训练权重热替换，以及零下载完整管线（TextEncoder + 8× Conv2d VAE + CFG + DiT/FLUX，支持 `txt2img` 与 `img2img`）。
 - **PySide6 桌面控制台**（[gui_switcher.py](gui_switcher.py) / [launch_gui.bat](launch_gui.bat)）：暗黑界面一键切换 17 种精度并同步配置，内置显存顾问及单层 / LLM / 文生图与图生图实测。
 - **不依赖 nvcc**：kernel 由 NVRTC 在运行时编译，再用 ctypes 调 `cuLaunchKernel` 启动，绕开 Windows 上 MSVC 版本与 CUDA 冲突导致 nvcc 崩溃的问题。
-- **FP8 训练数值模拟**：在小 Transformer 上对比 5 种 FP8 训练方案和 FP32 基线。
+- **冻结基座 QLoRA / LoRA 反传与 FP8 训练模拟**：`FP8Linear`、`NVFP4Linear` 与 `W4A16Linear` 内置有界工作区、严格 FP32 累加的输入梯度反传（`dX = dY @ W`，零额外激活缓存，兼容 `gradient_checkpointing` 与 `autocast`，推理 `no_grad` 下零开销）；另提供 [train/fp8_sim.py](train/fp8_sim.py) 用于全参数 FP8 伪量化模拟训练。
 
 ## 更新说明（2026-12）
 
@@ -41,7 +41,10 @@ PyTorch 兼容路径支持 FP8、NVFP4、MXFP4、NF4 和两种 INT4。它按块�
 3. **多代显卡兼容与训练模拟加速**：
    - 完善 GTX 10 / GTX 16 便携分块 PyTorch 路径（`portable_linear`）与 RTX 20 / RTX 30 跨架构编译验证（[tests/test_gpu_compat.py](tests/test_gpu_compat.py)、[tests/check_cuda_archs.py](tests/check_cuda_archs.py)，`sm_75/80/86/89` 全通过）。
    - `train/fp8_sim.py` 新增 `tensor_core=True` 紧凑半精度加速路径与 CUDA Graph 训练回放验证（[tests/test_compute.py](tests/test_compute.py)）。
-4. **许可证升级为 `MITNC-1.1`**：[LICENSE](LICENSE) 由冻结的 `MITNC-1.0` 更新为最新版 **MIT + No Capture License (`MITNC-1.1`, `SPDX: LicenseRef-MITNC-1.1`)**（Source-Available 许可，从按实体排除升级为基于行为的 No Capture 条款，保留 TDM 权利与完整 Safe Harbors / Exit Ramp 机制）。
+4. **新增冻结量化底座 `dX` 反传（原生支持 QLoRA / LoRA 微调）**：
+   - 为 [tfp8/_blas.py](tfp8/_blas.py)（免转置 `NN` 布局 `try_mm_dx`）、[tfp8/_chunked.py](tfp8/_chunked.py)（`chunked_backward_dx`、`portable_backward_dx`、`frozen_linear_apply`）及 `FP8Linear` / `NVFP4Linear` / `W4A16Linear` 补齐轻量 `autograd` 封装：纯推理下零开销；开启梯度时以严格 FP32 累加与 `<= workspace_mb`（默认 32 MiB）有界工作区反传 `dX = dY @ W`，不额外缓存前向激活 `X`，兼容 `torch.utils.checkpoint.checkpoint` 与 `torch.amp.autocast`（含 `NVFP4` 极小 `s_global` 防下溢与 CPU / GTX 10 / 16 便携路径）。
+   - 在 RTX 2080 Ti 上实测 `4096³` FP16 `dX` 反传吞吐达 `FP8 82.63 TFLOPS`、`NVFP4 84.04 TFLOPS`、`MXFP4 84.29 TFLOPS`，前向额外激活 `0.00 MB`，反传临时显存峰值严格受控在 `32.00 MB` 以内（含 `11008×4096` 大 FFN 分块反传），全套回归（[tests/test_tfp8.py](tests/test_tfp8.py)、[tests/test_fp4.py](tests/test_fp4.py)、[tests/test_gpu_compat.py](tests/test_gpu_compat.py)）通过。
+5. **许可证升级为 `MITNC-1.1`**：[LICENSE](LICENSE) 由冻结的 `MITNC-1.0` 更新为最新版 **MIT + No Capture License (`MITNC-1.1`, `SPDX: LicenseRef-MITNC-1.1`)**（Source-Available 许可，从按实体排除升级为基于行为的 No Capture 条款，保留 TDM 权利与完整 Safe Harbors / Exit Ramp 机制）。
 
 ### 2026-12 早期更新（相对 `52b0101`）
 
@@ -139,21 +142,43 @@ fp8_layer = FP8Linear.from_linear(linear, fmt="e4m3fn", group_size=128)
 
 ### 训练支持与常见模型适配
 
-- **推理层（`tfp8.FP8Linear` / `NVFP4Linear` / `W4A16Linear`）不可直接用于训练**：推理层权重以不可求导的 `uint8` buffer 常驻，不计算权重梯度 `dW`，也不反传激活梯度 `dX`（若要冻结底座做 QLoRA，需要外包自定义 `autograd.Function` 补齐 `dX` 反传）。
-- **FP8 模拟训练可直接调用 [train/fp8_sim.py](train/fp8_sim.py)**：提供继承 `nn.Linear`、带完整前向/反向 `autograd.Function`（覆盖 `Y`、`dX`、`dW` 三次 GEMM）的 `train.fp8_sim.FP8Linear` 与 `Recipe`，开启 `tensor_core=True`（仅 `granularity="tensor"`）可借助紧凑 FP16 Tensor Core + FP32 累加加速，兼容标准优化器与 CUDA Graph。
+本项目支持**两种训练形态**，边界明确：
+
+- **冻结基座 QLoRA / LoRA 微调（省显存，已原生支持 `dX` 反传）**：`tfp8.FP8Linear`、`NVFP4Linear` 与 `W4A16Linear`（`MXFP4 / NF4 / INT4`）内置轻量 `autograd` 桥接（[tfp8/_chunked.py](tfp8/_chunked.py) 的 `frozen_linear_apply` / `chunked_backward_dx` / `portable_backward_dx`）。只要 `x.requires_grad=True` 且处于梯度模式，反向传播会自动以**有界工作区（`<= workspace_mb`）+ 严格 FP32 累加**计算输入梯度 `dX = dY @ W`（且不额外保存前向输入激活 `X`，兼容 `torch.utils.checkpoint.checkpoint` 与 `torch.amp.autocast`；纯推理 / `torch.no_grad()` 下零额外开销）。量化基座权重本身保持冻结（不计算 `dW`），可直接外挂可训练 LoRA 旁路（建议 LoRA 权重保持 FP32）完成 LLM 微调。
+- **全参数 FP8 模拟训练（[train/fp8_sim.py](train/fp8_sim.py)）**：提供继承 `nn.Linear`、带完整前向/反向 `autograd.Function`（覆盖 `Y`、`dX`、`dW` 三次 GEMM）的 `train.fp8_sim.FP8Linear` 与 `Recipe`，开启 `tensor_core=True`（仅 `granularity="tensor"`）可借助紧凑 FP16 Tensor Core + FP32 累加加速，兼容标准优化器与 CUDA Graph。
 
 **常见训练模型适配一览**（仅针对 `nn.Linear` 层，暂无 FP8 卷积与融合 RNN 内核）：
 
 | 模型类型 | 代表模型 | 能否直接调用训练 | 可覆盖算力占比 | 说明 |
 |---|---|---|---:|---|
-| **大语言模型（LLM）** | Llama / Qwen / GPT / DeepSeek / BERT | **可直接调用** | **~95%+** | Attention（`q/k/v/o`）与 FFN 全是 `nn.Linear`；跳过 `embed` / `lm_head` / `Norm` |
-| **视觉 / 扩散 Transformer** | ViT / CLIP / DiT / SD3 / FLUX / Wan | **可直接调用** | **~90%+** | 主干 Transformer Block 全是 `nn.Linear`；首层 patch 卷积与 VAE 保持原精度 |
-| **全连接 / 表格 / 推荐** | MLP / MLP-Mixer / DeepFM / DCN | **可直接调用** | **~90%–100%** | 主体均为 `nn.Linear` |
+| **大语言模型（LLM）** | Llama / Qwen / GPT / DeepSeek / BERT | **可直接调用（QLoRA / 全参模拟）** | **~95%+** | Attention（`q/k/v/o`）与 FFN 全是 `nn.Linear`；跳过 `embed` / `lm_head` / `Norm` |
+| **视觉 / 扩散 Transformer** | ViT / CLIP / DiT / SD3 / FLUX / Wan | **可直接调用（QLoRA / 全参模拟）** | **~90%+** | 主干 Transformer Block 全是 `nn.Linear`；首层 patch 卷积与 VAE 保持原精度 |
+| **全连接 / 表格 / 推荐** | MLP / MLP-Mixer / DeepFM / DCN | **可直接调用（QLoRA / 全参模拟）** | **~90%–100%** | 主体均为 `nn.Linear` |
 | **UNet 扩散模型** | SD1.5 / SDXL UNet | **部分可调用** | ~30%–45% | 仅 Cross-Attention 与时间步投影的 `Linear` 可换，主力 `Conv2d` 残差块不支持 |
 | **传统 CNN / 检测** | ResNet / YOLO / ConvNeXt / MobileNet | **不适合** | <10% | 主力为 `Conv2d`，本项目无 FP8 卷积核（仅分类头 / 注意力 MLP 可换） |
 | **原生循环网络** | `nn.RNN` / `nn.LSTM` / `nn.GRU` | **不支持原生层** | — | 底层走打包 cuDNN 融合算子；仅外围 `Linear` 或手写基于 `nn.Linear` 的 Cell 可换 |
 
-**一键替换常见 Transformer 模型用于 FP8 模拟训练**：
+**冻结量化底座 + LoRA 旁路（QLoRA 微调最小示例）**：
+
+```python
+import torch
+import torch.nn as nn
+from demos.nvfp4_demo import NVFP4Linear   # 也可用 tfp8.FP8Linear 或 w4a16_formats.W4A16Linear
+
+class QuantLoRALinear(nn.Module):
+    def __init__(self, base_quant, in_f, out_f, r=16, alpha=32.0):
+        super().__init__()
+        self.base = base_quant             # 冻结的 FP8 / NVFP4 / MXFP4 / NF4 底座（自动反传 dX）
+        self.scale = alpha / r
+        self.lora_a = nn.Parameter(torch.randn(r, in_f, device="cuda", dtype=torch.float32) * 0.02)
+        self.lora_b = nn.Parameter(torch.zeros(out_f, r, device="cuda", dtype=torch.float32))
+
+    def forward(self, x):
+        delta = ((x.float() @ self.lora_a.t()) @ self.lora_b.t()).to(x.dtype) * self.scale
+        return self.base(x) + delta
+```
+
+**一键替换常见 Transformer 模型用于 FP8 全参模拟训练**：
 
 ```python
 import torch.nn as nn
@@ -361,7 +386,7 @@ Turing / Ampere 的 Tensor Core 硬件只认 FP16/BF16，不原生执行 FP8/FP4
 
 ## 已知限制
 
-- **仅支持权重量化推理（W8A16 / W4A16）**：`tfp8`、`NVFP4Linear` 与 `W4A16Linear` 均保持权重压缩常驻、激活以 FP16（或行缩放后转 FP16）参与计算。W8A8 激活与 FP8 KV Cache 会显式报 `NotImplementedError`，不会静默降级（独立原型 `fp8_cuda.py` 除外）；推理层（含 `decode_into`、`chunked_linear`）不支持反向传播，训练仅在 [train/fp8_sim.py](train/fp8_sim.py) 中提供伪量化模拟与紧凑半精度加速。
+- **权重量化层仅冻结更新（W8A16 / W4A16 推理与 QLoRA `dX` 反传）**：`tfp8`、`NVFP4Linear` 与 `W4A16Linear` 均保持权重压缩常驻、激活以 FP16（或行缩放后转 FP16）参与计算。W8A8 激活与 FP8 KV Cache 会显式报 `NotImplementedError`，不会静默降级（独立原型 `fp8_cuda.py` 除外）；这些量化层已支持**冻结基座下的输入梯度反传（`dX = dY @ W`）**以配合 LoRA / QLoRA 微调，但**不计算量化权重本身的梯度 `dW` / `db`**（`decode_into` 也仅限推理）。全参数微调或预训练仍需使用 PyTorch 原生 AMP，或通过 [train/fp8_sim.py](train/fp8_sim.py) 进行 FP8 伪量化模拟训练。
 - **4-bit 中批量融合核覆盖不均**：`NVFP4` 与 `MXFP4` 已完整支持融合 GEMV、融合 Tensor Core（`tc16/32/64` + `pipe64/128`）与大 `M` 直出分块 cuBLAS；`NF4 / INT4-Sym / INT4-Asym` 目前仅覆盖 `M=1..8` 融合 GEMV 与大 `M` 直出分块路径，缺少 `M=16..256` 中批量融合 Tensor Core 核，因此该区间延迟相对偏高。
 - **直出 cuBLAS 与双面板异步流水有触发条件**：私有严格 FP32 累加直出 cuBLAS（[tfp8/_blas.py](tfp8/_blas.py)）仅在无 bias、原生 FP16 输入输出、非确定性模式且 `min(M, N, K) ≥ 512`、`workspace_mb > 0` 时启用，带 bias 或 BF16/FP32 激活时会回退至带 FP32 暂存区的通用分块路径；双面板异步重叠（`_overlap_projection`）与转置解码目前主要针对 Turing（`sm_75`）与常见对齐维度调优，且在 CUDA Graph 捕获前须于同一设备与线程完成预热。
 - **无法突破原卡 FP16 Tensor Core 物理上限**：融合 GEMM（`warp64` / `pipe` / `gemm128`，约 45–65.5 TFLOPS）在超大 M 下仍低于 cuBLAS FP16（约 85–88 TFLOPS），大 M 需依赖有界直出 cuBLAS；同时最终计算仍跑在 FP16 Tensor Core（FP32 累加）上，大矩阵算力上限受制于原卡 FP16 算力，不等同于 Hopper / Ada / Blackwell 原生 FP8/FP4 的硬件倍速（尤其是 FP8→FP16 累加口径）。

@@ -10,7 +10,7 @@ import torch
 import precision_runtime as rt
 import fp8_cuda
 from tfp8 import _ext
-from tfp8._chunked import portable_linear
+from tfp8._chunked import portable_backward_dx, portable_linear
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -34,6 +34,9 @@ class CompatibilityTests(unittest.TestCase):
         y = portable_linear(x, 131, None, torch.float32, 1, decode)
         self.assertEqual(slices, [(0, 64), (64, 128), (128, 131)])
         torch.testing.assert_close(y, x @ w.t(), atol=1e-4, rtol=1e-4)
+        dy = torch.randn(520, 131)
+        dx = portable_backward_dx(dy, 512, torch.float32, 1, lambda s, e: w[s:e])
+        torch.testing.assert_close(dx, dy @ w, atol=1e-4, rtol=1e-4)
 
     def test_cpu_portable(self):
         self.check_formats("cpu")
@@ -52,6 +55,20 @@ class CompatibilityTests(unittest.TestCase):
                 y = layer(x)
                 expected = x.double() @ ref.t() + lin.bias.double()
                 torch.testing.assert_close(y.double(), expected, rtol=1e-3, atol=1e-4)
+            with torch.enable_grad():
+                xg = torch.randn(3, 5, 256, device=device, dtype=torch.float16, requires_grad=True)
+                yg = layer(xg)
+                dyg = torch.randn_like(yg)
+                yg.backward(dyg)
+                torch.testing.assert_close(xg.grad.double(), dyg.double() @ ref, rtol=2e-3, atol=2e-4)
+        with torch.enable_grad():
+            nv_layer = rt.nvfp4_demo.NVFP4Linear.from_linear(lin, workspace_mb=0)
+            nv_ref = nv_layer._decode(0, 137).double()
+            xg = torch.randn(3, 5, 256, device=device, dtype=torch.float16, requires_grad=True)
+            yg = nv_layer(xg)
+            dyg = torch.randn_like(yg)
+            yg.backward(dyg)
+            torch.testing.assert_close(xg.grad.double(), dyg.double() @ nv_ref, rtol=2e-3, atol=2e-4)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_portable_cuda(self):

@@ -212,6 +212,129 @@ class FP4Tests(unittest.TestCase):
                 torch.testing.assert_close(out_g, layer(x), rtol=0, atol=0)
                 x.neg_()
 
+    def test_frozen_backward_dx_and_qlora(self):
+        self.require_cuda()
+        from torch.utils.checkpoint import checkpoint
+        from tfp8 import _blas
+
+        # 1. dX numerical accuracy across all 5 four-bit formats, dtypes, shapes, and tiling
+        k, n = 512, 768
+        src = torch.nn.Linear(k, n, bias=True, device="cuda", dtype=torch.float16)
+        for fmt in ("nvfp4", "mxfp4", "nf4", "int4_sym", "int4_asym"):
+            layer = (nv.NVFP4Linear.from_linear(src, workspace_mb=32) if fmt == "nvfp4"
+                     else w4.W4A16Linear.from_linear(src, fmt, workspace_mb=32))
+            w_ref = layer._decode(0, n).double()
+            for ws in (0, 1, 32):
+                layer.workspace_mb = ws
+                for xd in (torch.float16, torch.bfloat16, torch.float32):
+                    if ws == 1 and xd == torch.bfloat16:
+                        continue
+                    x = torch.randn(2, 13, k, device="cuda", dtype=xd, requires_grad=True)
+                    y = layer(x)
+                    self.assertTrue(y.requires_grad)
+                    dy = torch.randn(13, 2, n, device="cuda", dtype=y.dtype).transpose(0, 1)
+                    y.backward(dy)
+                    self.assertEqual(x.grad.shape, x.shape)
+                    self.assertEqual(x.grad.dtype, xd)
+                    ref = dy.double() @ w_ref
+                    rel = (x.grad.double() - ref).norm() / ref.norm().clamp_min(1e-6)
+                    self.assertLess(rel.item(), 1e-2 if xd == torch.bfloat16 else 2e-3,
+                                    f"{fmt} ws={ws} xd={xd}")
+            # Empty M=0 backward
+            x0 = torch.empty(0, k, device="cuda", dtype=torch.float16, requires_grad=True)
+            y0 = layer(x0)
+            y0.backward(torch.empty_like(y0))
+            self.assertEqual(x0.grad.shape, (0, k))
+
+        # 2. NVFP4 tiny s_global anti-underflow in dX (Fast Path 1, Path 3 retry, Fast Path 2 FP32)
+        src_tiny = torch.nn.Linear(512, 512, bias=False, device="cuda", dtype=torch.float16)
+        with torch.no_grad():
+            src_tiny.weight.fill_(2.0 ** -24)
+        nv_tiny = nv.NVFP4Linear.from_linear(src_tiny, workspace_mb=32)
+        expected_dx = torch.full((513, 512), 2.0 ** -8, device="cuda", dtype=torch.float16)
+        dy_tiny = torch.full((513, 512), 128.0, device="cuda", dtype=torch.float16)
+        x_tiny = torch.full((513, 512), 128.0, device="cuda", dtype=torch.float16, requires_grad=True)
+        nv_tiny(x_tiny).backward(dy_tiny)
+        self.assertTrue(torch.equal(x_tiny.grad, expected_dx))
+        handle = _blas.current_handle(x_tiny.get_device())
+        if handle is not None:
+            x_retry = x_tiny.detach().clone().requires_grad_(True)
+            with patch.object(handle, "try_mm_dx", return_value=False):
+                nv_tiny(x_retry).backward(dy_tiny)
+            self.assertTrue(torch.equal(x_retry.grad, expected_dx))
+        nv_tiny.workspace_mb = 1
+        x_f32 = torch.full((513, 512), 128.0, device="cuda", dtype=torch.float32, requires_grad=True)
+        nv_tiny(x_f32).backward(dy_tiny)
+        torch.testing.assert_close(x_f32.grad, expected_dx.float(), rtol=0, atol=0)
+
+        # 3. 2-layer NVFP4 + MXFP4 QLoRA training with gradient checkpointing + autocast
+        class LoRA(torch.nn.Module):
+            def __init__(self, base, in_f, out_f, r=8):
+                super().__init__()
+                self.base = base
+                # Standard QLoRA: tiny trainable LoRA master weights stay in FP32
+                self.a = torch.nn.Parameter(torch.randn(r, in_f, device="cuda", dtype=torch.float32) * 0.05)
+                self.b = torch.nn.Parameter(torch.randn(out_f, r, device="cuda", dtype=torch.float32) * 0.05)
+
+            def forward(self, x):
+                return self.base(x) + ((x.float() @ self.a.t()) @ self.b.t()).to(x.dtype)
+
+        torch.manual_seed(91)
+        l0 = torch.nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.float16)
+        l1 = torch.nn.Linear(512, 256, bias=False, device="cuda", dtype=torch.float16)
+        q0 = nv.NVFP4Linear.from_linear(l0, workspace_mb=32)
+        q1 = w4.W4A16Linear.from_linear(l1, "mxfp4", workspace_mb=32)
+        q0_snap = q0.qweight.clone()
+        q1_snap = q1.qweight.clone()
+        m0 = LoRA(q0, 256, 512)
+        m1 = LoRA(q1, 512, 256)
+
+        w0_ref = q0._decode(0, 512).float()
+        w1_ref = q1._decode(0, 256).float()
+        r0_a = m0.a.detach().float().clone().requires_grad_(True)
+        r0_b = m0.b.detach().float().clone().requires_grad_(True)
+        r1_a = m1.a.detach().float().clone().requires_grad_(True)
+        r1_b = m1.b.detach().float().clone().requires_grad_(True)
+
+        x_in = torch.randn(32, 256, device="cuda", dtype=torch.float16, requires_grad=True)
+        target = torch.randn(32, 256, device="cuda", dtype=torch.float32)
+
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            h = checkpoint(lambda t: torch.nn.functional.silu(m0(t)), x_in, use_reentrant=False)
+            out = m1(h)
+        torch.nn.functional.mse_loss(out.float(), target).backward()
+
+        x_ref = x_in.detach().float().clone().requires_grad_(True)
+        h_ref = torch.nn.functional.silu(x_ref @ w0_ref.t() + (x_ref @ r0_a.t()) @ r0_b.t())
+        out_ref = h_ref @ w1_ref.t() + (h_ref @ r1_a.t()) @ r1_b.t()
+        torch.nn.functional.mse_loss(out_ref, target).backward()
+
+        for name, got, want in (
+            ("x.grad", x_in.grad, x_ref.grad),
+            ("m0.a", m0.a.grad, r0_a.grad),
+            ("m0.b", m0.b.grad, r0_b.grad),
+            ("m1.a", m1.a.grad, r1_a.grad),
+            ("m1.b", m1.b.grad, r1_b.grad),
+        ):
+            self.assertIsNotNone(got, name)
+            self.assertTrue(torch.isfinite(got).all(), name)
+            rel = (got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-6)
+            self.assertLess(rel.item(), 2e-2, f"{name} rel={rel.item():.4f}")
+
+        opt = torch.optim.AdamW([m0.a, m0.b, m1.a, m1.b], lr=3e-2)
+        x_fixed = x_in.detach()
+        losses = []
+        for _ in range(15):
+            opt.zero_grad(set_to_none=True)
+            h = checkpoint(lambda t: torch.nn.functional.silu(m0(t)), x_fixed, use_reentrant=False)
+            loss = torch.nn.functional.mse_loss(m1(h).float(), target)
+            loss.backward()
+            opt.step()
+            losses.append(loss.item())
+        self.assertLess(losses[-1], losses[0] * 0.5, losses)
+        self.assertTrue(torch.equal(q0.qweight, q0_snap))
+        self.assertTrue(torch.equal(q1.qweight, q1_snap))
+
 
 if __name__ == "__main__":
     unittest.main()

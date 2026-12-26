@@ -244,3 +244,171 @@ def portable_linear(x, n, bias, dtype, workspace_mb, decode):
                 x[i:i + rows].float(), weight, b)
         del weight
     return out
+
+
+def _dx_tile_shape(M, N, K, workspace_mb, *, extra_acc=False):
+    """Fit both [bn,K] FP16 decoded weights and [bm,K] FP32 dX accumulators in workspace_mb."""
+    if workspace_mb == 0:
+        return min(M, 256), min(N, 64)
+    budget = workspace_mb << 20
+    row_bytes = 8 * K if extra_acc else 4 * K
+    if budget < 2 * K + row_bytes:
+        raise ValueError(f"workspace_mb={workspace_mb} cannot fit one weight row and dX row for K={K}")
+    # Keep all M rows of FP32 dX when possible while reserving room for wide N weight slices.
+    max_acc = max(row_bytes, budget - min(2 * N * K, budget // 2))
+    bm = min(M, max(1, max_acc // row_bytes))
+    if 128 <= bm < M:
+        bm = bm // 128 * 128
+    bn = min(N, max(1, (budget - row_bytes * bm) // (2 * K)))
+    if 128 <= bn < N:
+        bn = bn // 128 * 128
+    return bm, bn
+
+
+@torch.no_grad()
+def chunked_backward_dx(dy16, dys, K, out_dtype, workspace_mb, dequant_into, *,
+                        direct_blas=False, alpha=1.0):
+    """Compute dX = (dy16 * dys * alpha) @ W with bounded workspace and strict FP32 accumulation."""
+    if out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return chunked_backward_dx(dy16, dys, K, torch.float32, workspace_mb, dequant_into,
+                                   direct_blas=direct_blas, alpha=alpha).to(out_dtype)
+    if torch.is_autocast_enabled("cuda"):
+        with torch.amp.autocast("cuda", enabled=False):
+            return chunked_backward_dx(dy16, dys, K, out_dtype, workspace_mb, dequant_into,
+                                       direct_blas=direct_blas, alpha=alpha)
+    M, N = dy16.shape
+    dx = torch.empty(M, K, dtype=out_dtype, device=dy16.device)
+    if not M or not K:
+        return dx
+    if not N:
+        return dx.zero_()
+    alpha = float(alpha)
+    unit_alpha = (alpha == 1.0)
+    handle = None
+    if (direct_blas and dy16.dtype == torch.float16
+            and dy16.is_contiguous() and not dy16.is_neg()
+            and not torch.are_deterministic_algorithms_enabled()):
+        from . import _blas
+        handle = _blas.current_handle(dy16.get_device())
+
+    capacity = (workspace_mb << 20) // (2 * K) if workspace_mb else 64
+    if capacity < 1:
+        raise ValueError(f"workspace_mb={workspace_mb} cannot fit one weight row for K={K}")
+
+    # Fast path 1: entire W [N, K] fits in one slice -> single NN GEMM directly to dx.
+    if (N <= capacity and dys is None
+            and ((out_dtype == torch.float16 and handle is not None)
+                 or (out_dtype == torch.float32 and (unit_alpha or handle is not None)))):
+        w16 = dy16.new_empty((N, K))
+        dequant_into(w16, 0, N)
+        if handle is not None:
+            if handle.try_mm_dx(dy16, w16, dx, alpha=alpha, beta=0.0):
+                return dx
+            del w16
+            return chunked_backward_dx(dy16, dys, K, out_dtype, workspace_mb, dequant_into,
+                                       direct_blas=False, alpha=alpha)
+        torch.mm(dy16, w16, out_dtype=torch.float32, out=dx)
+        return dx
+
+    # Fast path 2: FP32 dx itself is the accumulator across N slices (single pass over W).
+    if out_dtype == torch.float32 and dys is None and handle is not None:
+        bn = min(N, capacity)
+        if bn < N and bn >= 128:
+            bn = bn // 128 * 128
+        weights = dy16.new_empty((bn, K))
+        for n0 in range(0, N, bn):
+            n = min(N - n0, bn)
+            w16 = weights if n == bn else weights[:n]
+            dequant_into(w16, n0, n0 + n)
+            dy_slice = dy16 if n == N else dy16[:, n0:n0 + n]
+            if not handle.try_mm_dx(dy_slice, w16, dx, alpha=alpha, beta=0.0 if n0 == 0 else 1.0):
+                del weights, w16, dy_slice
+                return chunked_backward_dx(dy16, dys, K, out_dtype, workspace_mb, dequant_into,
+                                           direct_blas=False, alpha=alpha)
+        return dx
+
+    # General bounded path: [bn, K] FP16 weights + [bm, K] FP32 dX tile inside workspace_mb.
+    bm, bn = _dx_tile_shape(M, N, K, workspace_mb, extra_acc=(handle is None))
+    w_elems = (bn * K + 7) & ~7
+    buf = torch.empty(w_elems + 2 * bm * K, dtype=torch.float16, device=dy16.device)
+    weights = buf[:bn * K].view(bn, K)
+    acc_buf = buf[w_elems:].view(torch.float32).view(bm, K)
+    if dys is None:
+        scales = None if unit_alpha else torch.full((M,), alpha, device=dy16.device, dtype=torch.float32)
+    else:
+        scales = dys if unit_alpha else dys * alpha
+
+    for m0 in range(0, M, bm):
+        m = min(M - m0, bm)
+        acc = acc_buf if m == bm else acc_buf[:m]
+        for n0 in range(0, N, bn):
+            n = min(N - n0, bn)
+            w16 = weights if n == bn else weights[:n]
+            dequant_into(w16, n0, n0 + n)
+            dy_tile = dy16[m0:m0 + m, n0:n0 + n]
+            if handle is not None and handle.try_mm_dx(dy_tile, w16, acc, alpha=1.0,
+                                                       beta=0.0 if n0 == 0 else 1.0):
+                continue
+            if n0 == 0:
+                torch.mm(dy_tile, w16, out_dtype=torch.float32, out=acc)
+            else:
+                acc.add_(torch.mm(dy_tile, w16, out_dtype=torch.float32))
+        row_s = scales if scales is None or m == M else scales[m0:m0 + m]
+        _ext.epilogue_into(dx if m == M else dx[m0:m0 + m], acc, row_s, None, 0)
+    return dx
+
+
+@torch.no_grad()
+def portable_backward_dx(dy, k, dtype, workspace_mb, decode):
+    """FP32 PyTorch fallback for dX = dy @ W, tiling both M and N within workspace_mb."""
+    if dy.is_cuda and torch.is_autocast_enabled("cuda"):
+        with torch.amp.autocast("cuda", enabled=False):
+            return portable_backward_dx(dy, k, dtype, workspace_mb, decode)
+    m, n = dy.shape
+    dx = dy.new_empty((m, k), dtype=dtype)
+    if not m or not k:
+        return dx
+    if not n:
+        return dx.zero_()
+    budget = (workspace_mb or 1) << 20
+    cols = min(n, max(1, budget // max(1, 32 * k))) if workspace_mb else min(n, 64)
+    rows = max(1, budget // max(1, 8 * (k + cols)))
+    for i in range(0, m, rows):
+        i_end = min(i + rows, m)
+        acc = torch.zeros((i_end - i, k), dtype=torch.float32, device=dy.device)
+        for j in range(0, n, cols):
+            j_end = min(j + cols, n)
+            weight = decode(j, j_end).float()
+            acc.addmm_(dy[i:i_end, j:j_end].float(), weight)
+            del weight
+        dx[i:i_end] = acc.to(dtype)
+    return dx
+
+
+class _FrozenLinearFn(torch.autograd.Function):
+    """Autograd bridge for frozen quantized layers: computes dX = dY @ W with zero saved X."""
+
+    @staticmethod
+    def forward(ctx, x, layer):
+        ctx.layer = layer
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
+                return layer.forward(x)
+        with torch.no_grad():
+            return layer.forward(x)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        if grad_output is None:
+            return None, None
+        with torch.no_grad():
+            dx = ctx.layer._backward_dx(grad_output, ctx.x_shape, ctx.x_dtype)
+        return dx, None
+
+
+def frozen_linear_apply(x, layer):
+    """Run layer forward under autograd so upstream gradients dX flow through frozen weights."""
+    return _FrozenLinearFn.apply(x, layer)

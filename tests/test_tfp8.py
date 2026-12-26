@@ -1804,6 +1804,182 @@ def test_gemm128_swizzle_and_medium_m():
             assert ((y - ref).abs() <= tol).all(), f"gemm128 mismatch M={M} N={N} G={G} {xd}->{od}"
 
 
+def test_frozen_backward_dx_and_qlora():
+    """Verify frozen-weight dX = dY @ W autograd across CPU/CUDA, dtypes, tiling, fallback,
+    gradient checkpointing, autocast, and multi-layer QLoRA training."""
+    from unittest.mock import patch
+    from torch.utils.checkpoint import checkpoint
+    from tfp8 import _blas
+
+    torch.manual_seed(81)
+    # 1. CPU portable backward (3D input, non-contiguous grad_output, M=0)
+    lin_cpu = nn.Linear(128, 97, bias=True, dtype=torch.float32)
+    f_cpu = FP8Linear.from_linear(lin_cpu, fmt="e4m3fn", group_size=32, workspace_mb=0)
+    w_cpu = f_cpu.dequantized_weight().double()
+    x_cpu = torch.randn(2, 7, 128, dtype=torch.float32, requires_grad=True)
+    y_cpu = f_cpu(x_cpu)
+    dy_cpu = torch.randn(7, 2, 97, dtype=y_cpu.dtype).transpose(0, 1)  # non-contiguous
+    y_cpu.backward(dy_cpu)
+    ref_dx = (dy_cpu.double() @ w_cpu).float()
+    torch.testing.assert_close(x_cpu.grad, ref_dx, rtol=1e-4, atol=1e-4)
+    # Empty M=0 backward
+    x0 = torch.empty(0, 128, dtype=torch.float32, requires_grad=True)
+    y0 = f_cpu(x0)
+    y0.backward(torch.empty_like(y0))
+    assert x0.grad.shape == (0, 128) and x0.grad.dtype == torch.float32
+
+    if not CUDA:
+        return
+
+    # 2. CUDA dX accuracy across formats, dtypes, shapes, workspace budgets, and fallback paths
+    for fmt, G in (("e4m3fn", None), ("e4m3fn", 128), ("e5m2", 128)):
+        K, N = 512, 640
+        lin = nn.Linear(K, N, bias=True, device="cuda", dtype=torch.float16)
+        f = FP8Linear.from_linear(lin, fmt=fmt, group_size=G, workspace_mb=32)
+        W = f.dequantized_weight().double()
+        for ws in (0, 1, 32):
+            f.workspace_mb = ws
+            for xd, od in (
+                (torch.float16, torch.float16),
+                (torch.bfloat16, torch.bfloat16),
+                (torch.float32, torch.float16),
+                (torch.float16, torch.float32),
+                (torch.float32, torch.float32),
+            ):
+                f.out_dtype = od
+                for shape in ((1, K), (2, 17, K), (513, K), (0, K)):
+                    if ws == 1 and shape == (513, K) and (xd, od) not in ((torch.float16, torch.float16), (torch.float32, torch.float16)):
+                        continue
+                    x = torch.randn(*shape, device="cuda", dtype=xd, requires_grad=True)
+                    y = f(x)
+                    assert y.requires_grad and y.dtype == od
+                    if len(shape) == 3:
+                        dy = torch.randn(shape[1], shape[0], N, device="cuda", dtype=od).transpose(0, 1)
+                    else:
+                        dy = torch.randn(*shape[:-1], N, device="cuda", dtype=od)
+                    y.backward(dy)
+                    assert x.grad is not None and x.grad.shape == shape and x.grad.dtype == xd
+                    if x.numel() == 0:
+                        continue
+                    ref = dy.double() @ W
+                    err = (x.grad.double() - ref).abs()
+                    eps = 2e-2 if torch.bfloat16 in (xd, od) else 5e-3
+                    scale = ref.abs().max().clamp_min(1.0)
+                    assert (err.max() / scale).item() < eps, (
+                        f"dX mismatch {fmt} G={G} ws={ws} {xd}->{od} shape={shape}: {(err.max() / scale).item()}"
+                    )
+        # Exercise handle=None and try_mm_dx=False retry paths
+        f.workspace_mb = 1
+        f.out_dtype = torch.float16
+        x_t = torch.randn(64, K, device="cuda", dtype=torch.float16, requires_grad=True)
+        dy_t = torch.randn(64, N, device="cuda", dtype=torch.float16)
+        ref_t = dy_t.double() @ W
+        with patch.object(_blas, "current_handle", return_value=None):
+            f(x_t).backward(dy_t)
+        assert ((x_t.grad.double() - ref_t).abs().max() / ref_t.abs().max().clamp_min(1.0)).item() < 5e-3
+        handle = _blas.current_handle(x_t.get_device())
+        if handle is not None:
+            for xd_r, ws_r in ((torch.float16, 32), (torch.float32, 1)):
+                x_r = torch.randn(64, K, device="cuda", dtype=xd_r, requires_grad=True)
+                with patch.object(handle, "try_mm_dx", return_value=False):
+                    f.workspace_mb = ws_r
+                    f(x_r).backward(dy_t)
+                assert ((x_r.grad.double() - ref_t).abs().max() / ref_t.abs().max().clamp_min(1.0)).item() < 5e-3
+
+    # 3. NaN fallback (_back_off) still propagates finite dX and keeps fallback weights frozen
+    f_fb = FP8Linear.from_linear(nn.Linear(128, 128, bias=False, device="cuda"), fmt="e4m3fn")
+    f_fb._back_off("test fallback")
+    assert all(not p.requires_grad for p in f_fb.fallback.parameters())
+    x_fb = torch.randn(8, 128, device="cuda", dtype=torch.float16, requires_grad=True)
+    y_fb = f_fb(x_fb)
+    dy_fb = torch.randn_like(y_fb)
+    y_fb.backward(dy_fb)
+    ref_fb = (dy_fb.float() @ f_fb.fallback.lin.weight).to(x_fb.dtype)
+    torch.testing.assert_close(x_fb.grad, ref_fb, rtol=1e-3, atol=1e-3)
+
+    # 4. End-to-end 2-layer QLoRA training with gradient checkpointing + autocast
+    class LoRAWrapper(nn.Module):
+        def __init__(self, base, in_f, out_f, r=8):
+            super().__init__()
+            self.base = base
+            # Standard QLoRA: tiny trainable LoRA master weights stay in FP32
+            self.lora_a = nn.Parameter(torch.randn(r, in_f, device="cuda", dtype=torch.float32) * 0.05)
+            self.lora_b = nn.Parameter(torch.randn(out_f, r, device="cuda", dtype=torch.float32) * 0.05)
+
+        def forward(self, x):
+            return self.base(x) + ((x.float() @ self.lora_a.t()) @ self.lora_b.t()).to(x.dtype)
+
+    torch.manual_seed(82)
+    l0 = nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.float16)
+    l1 = nn.Linear(512, 256, bias=False, device="cuda", dtype=torch.float16)
+    q0 = FP8Linear.from_linear(l0, fmt="e4m3fn", group_size=128, nan_check=False)
+    q1 = FP8Linear.from_linear(l1, fmt="e4m3fn", group_size=128, nan_check=False)
+    q0.out_dtype = torch.float16
+    q1.out_dtype = torch.float16
+    q0_snap = q0.qweight.clone()
+    q1_snap = q1.qweight.clone()
+
+    m0 = LoRAWrapper(q0, 256, 512)
+    m1 = LoRAWrapper(q1, 512, 256)
+
+    # Reference model with frozen FP32-dequantized weights and identical LoRA adapters
+    r0_base = nn.Linear(256, 512, bias=False, device="cuda", dtype=torch.float32)
+    r1_base = nn.Linear(512, 256, bias=False, device="cuda", dtype=torch.float32)
+    with torch.no_grad():
+        r0_base.weight.copy_(q0.dequantized_weight())
+        r1_base.weight.copy_(q1.dequantized_weight())
+    r0_base.requires_grad_(False)
+    r1_base.requires_grad_(False)
+    r0_a = m0.lora_a.detach().float().clone().requires_grad_(True)
+    r0_b = m0.lora_b.detach().float().clone().requires_grad_(True)
+    r1_a = m1.lora_a.detach().float().clone().requires_grad_(True)
+    r1_b = m1.lora_b.detach().float().clone().requires_grad_(True)
+
+    x_in = torch.randn(32, 256, device="cuda", dtype=torch.float16, requires_grad=True)
+    target = torch.randn(32, 256, device="cuda", dtype=torch.float32)
+
+    with torch.amp.autocast("cuda", dtype=torch.float16):
+        h = checkpoint(lambda t: torch.nn.functional.silu(m0(t)), x_in, use_reentrant=False)
+        out = m1(h)
+    loss = torch.nn.functional.mse_loss(out.float(), target)
+    loss.backward()
+
+    x_ref = x_in.detach().float().clone().requires_grad_(True)
+    h_ref = torch.nn.functional.silu(r0_base(x_ref) + (x_ref @ r0_a.t()) @ r0_b.t())
+    out_ref = r1_base(h_ref) + (h_ref @ r1_a.t()) @ r1_b.t()
+    loss_ref = torch.nn.functional.mse_loss(out_ref, target)
+    loss_ref.backward()
+
+    for name, got, want in (
+        ("x.grad", x_in.grad, x_ref.grad),
+        ("m0.lora_a", m0.lora_a.grad, r0_a.grad),
+        ("m0.lora_b", m0.lora_b.grad, r0_b.grad),
+        ("m1.lora_a", m1.lora_a.grad, r1_a.grad),
+        ("m1.lora_b", m1.lora_b.grad, r1_b.grad),
+    ):
+        assert got is not None and torch.isfinite(got).all(), name
+        rel = (got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-6)
+        assert rel.item() < 2e-2, f"QLoRA grad mismatch {name}: rel={rel.item():.4f}"
+
+    # Run 15 AdamW optimization steps and verify loss decreases cleanly while base stays frozen
+    opt = torch.optim.AdamW([m0.lora_a, m0.lora_b, m1.lora_a, m1.lora_b], lr=3e-2)
+    x_fixed = x_in.detach()
+    init_loss = None
+    final_loss = None
+    for step in range(15):
+        opt.zero_grad(set_to_none=True)
+        h = checkpoint(lambda t: torch.nn.functional.silu(m0(t)), x_fixed, use_reentrant=False)
+        cur = torch.nn.functional.mse_loss(m1(h).float(), target)
+        cur.backward()
+        opt.step()
+        val = cur.item()
+        if step == 0:
+            init_loss = val
+        final_loss = val
+    assert math.isfinite(final_loss) and final_loss < init_loss * 0.5, (init_loss, final_loss)
+    assert torch.equal(q0.qweight, q0_snap) and torch.equal(q1.qweight, q1_snap)
+
+
 if __name__ == "__main__":
     import sys
     fails = 0
