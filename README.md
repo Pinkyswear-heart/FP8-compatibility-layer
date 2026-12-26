@@ -402,6 +402,10 @@ Turing / Ampere 的 Tensor Core 硬件只认 FP16/BF16，不原生执行 FP8/FP4
 - **老架构依赖与实机验证范围**：GTX 10（Pascal）因 PyTorch CUDA 13.x 移除底层支持而必须使用独立 CUDA 12.6 环境，GTX 10 / GTX 16 均走 PyTorch 分块解码 + FP32 路径（优先解决显存容量而非算力）。全部融合核性能与长烤数据仅在单张共享使用的 **RTX 2080 Ti** 上实测；GTX 10/16 兼容路径已在 2080 Ti 强制跑通，RTX 30（`sm_86`）与 `sm_80 / sm_89` 已通过三组 CUDA 源码交叉编译，待对应实机进一步验证。
 - **社区 Checkpoint 格式未自动映射**：`FP8Linear.from_fp8_checkpoint` 仅校验 `dtype` 与 `scale` 形状，尚未内置适配 Hugging Face / vLLM / DeepSeek / ComfyUI 等外部 checkpoint 的专有 metadata 键名布局，加载前需按接口约定自行整理权重与缩放张量。
 
+## 贡献者
+
+- **OpenAI Codex** 协助优化 FP8 矩阵乘与权重解码内核，并在 RTX 2080 Ti 上进行性能测试和正确性验证。
+
 ## 许可证
 
 [MITNC-1.1（MIT + No Capture License）](LICENSE)（`SPDX: LicenseRef-MITNC-1.1`，Source-Available License）
