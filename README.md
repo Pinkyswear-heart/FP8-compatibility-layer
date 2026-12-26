@@ -137,6 +137,51 @@ from tfp8 import FP8Linear
 fp8_layer = FP8Linear.from_linear(linear, fmt="e4m3fn", group_size=128)
 ```
 
+### 训练支持与常见模型适配
+
+- **推理层（`tfp8.FP8Linear` / `NVFP4Linear` / `W4A16Linear`）不可直接用于训练**：推理层权重以不可求导的 `uint8` buffer 常驻，不计算权重梯度 `dW`，也不反传激活梯度 `dX`（若要冻结底座做 QLoRA，需要外包自定义 `autograd.Function` 补齐 `dX` 反传）。
+- **FP8 模拟训练可直接调用 [train/fp8_sim.py](train/fp8_sim.py)**：提供继承 `nn.Linear`、带完整前向/反向 `autograd.Function`（覆盖 `Y`、`dX`、`dW` 三次 GEMM）的 `train.fp8_sim.FP8Linear` 与 `Recipe`，开启 `tensor_core=True`（仅 `granularity="tensor"`）可借助紧凑 FP16 Tensor Core + FP32 累加加速，兼容标准优化器与 CUDA Graph。
+
+**常见训练模型适配一览**（仅针对 `nn.Linear` 层，暂无 FP8 卷积与融合 RNN 内核）：
+
+| 模型类型 | 代表模型 | 能否直接调用训练 | 可覆盖算力占比 | 说明 |
+|---|---|---|---:|---|
+| **大语言模型（LLM）** | Llama / Qwen / GPT / DeepSeek / BERT | **可直接调用** | **~95%+** | Attention（`q/k/v/o`）与 FFN 全是 `nn.Linear`；跳过 `embed` / `lm_head` / `Norm` |
+| **视觉 / 扩散 Transformer** | ViT / CLIP / DiT / SD3 / FLUX / Wan | **可直接调用** | **~90%+** | 主干 Transformer Block 全是 `nn.Linear`；首层 patch 卷积与 VAE 保持原精度 |
+| **全连接 / 表格 / 推荐** | MLP / MLP-Mixer / DeepFM / DCN | **可直接调用** | **~90%–100%** | 主体均为 `nn.Linear` |
+| **UNet 扩散模型** | SD1.5 / SDXL UNet | **部分可调用** | ~30%–45% | 仅 Cross-Attention 与时间步投影的 `Linear` 可换，主力 `Conv2d` 残差块不支持 |
+| **传统 CNN / 检测** | ResNet / YOLO / ConvNeXt / MobileNet | **不适合** | <10% | 主力为 `Conv2d`，本项目无 FP8 卷积核（仅分类头 / 注意力 MLP 可换） |
+| **原生循环网络** | `nn.RNN` / `nn.LSTM` / `nn.GRU` | **不支持原生层** | — | 底层走打包 cuDNN 融合算子；仅外围 `Linear` 或手写基于 `nn.Linear` 的 Cell 可换 |
+
+**一键替换常见 Transformer 模型用于 FP8 模拟训练**：
+
+```python
+import torch.nn as nn
+from train.fp8_sim import FP8Linear, Recipe
+
+recipe = Recipe("fp8_tc", fwd="e4m3", bwd="e5m2", granularity="tensor", tensor_core=True)
+
+def replace_linear_for_fp8_train(module, skip=("embed", "lm_head", "head")):
+    for name, child in list(module.named_children()):
+        if any(k in name.lower() for k in skip):
+            continue
+        if isinstance(child, nn.Linear):
+            fp8 = FP8Linear(child.in_features, child.out_features, bias=child.bias is not None).to(
+                device=child.weight.device, dtype=child.weight.dtype
+            )
+            fp8.weight.data.copy_(child.weight.data)
+            if child.bias is not None:
+                fp8.bias.data.copy_(child.bias.data)
+            fp8.recipe = recipe
+            setattr(module, name, fp8)
+        else:
+            replace_linear_for_fp8_train(child, skip)
+```
+
+> **训练使用提示**：
+> 1. [train/fp8_sim.py](train/fp8_sim.py) 属于**伪量化模拟训练**，主权重与优化器状态仍为 **FP32**（**不省显存**），主要用于在无原生 FP8 硬件的显卡上验证 FP8 训练数值收敛或做量化感知训练（QAT）；平时训练 CNN / RNN 或日常追求最快速度与更低显存，建议直接使用 PyTorch 原生 `torch.amp.autocast("cuda", dtype=torch.float16)` + `GradScaler`。
+> 2. `granularity="tensor"`（含 `tensor_core=True`）对张量维度无整除限制；`granularity="block"` 要求参与矩阵乘收缩的维度为 32 的倍数。
+
 ### 示例
 
 ```bash
@@ -316,12 +361,13 @@ Turing / Ampere 的 Tensor Core 硬件只认 FP16/BF16，不原生执行 FP8/FP4
 
 ## 已知限制
 
-- `tfp8` 目前只支持 **W8A16**。W8A8 激活、FP8 KV Cache 会显式报 `NotImplementedError`，不会静默降级。
-- `NF4 / INT4-Sym / INT4-Asym` 目前实现了 `M=1..8` 融合 GEMV 与大 `M` 直出分块路径，尚未补齐类似 `NVFP4 / MXFP4` 的融合 `tc16/32/64` 与 `pipe64/128` 中批量 Tensor Core 核，因此 `M=16..128` 区间延迟偏高。
-- 融合 GEMM（`warp64` / `pipe` / `gemm128`，约 45–65.5 TFLOPS）在超大 M 下仍低于 cuBLAS FP16（约 85–88 TFLOPS），因此大 M 默认走有界双面板直出 cuBLAS 路径。
-- 在 Windows/WDDM 上，eager 模式下的小层单 token 调用仍对 kernel 提交延迟敏感（建议配合 `decode_into` 或 CUDA Graph 获得稳定低延迟）。
-- `FP8Linear.from_fp8_checkpoint` 只校验 dtype 和 scale 形状，还没有对接任何社区 checkpoint 的真实 metadata 布局。
-- **性能数据只在单张共享使用的 RTX 2080 Ti 上测过。** 即使在 2080 Ti 上，绝对耗时会受外部负载和时钟状态影响，比值更有参考价值。
+- **仅支持权重量化推理（W8A16 / W4A16）**：`tfp8`、`NVFP4Linear` 与 `W4A16Linear` 均保持权重压缩常驻、激活以 FP16（或行缩放后转 FP16）参与计算。W8A8 激活与 FP8 KV Cache 会显式报 `NotImplementedError`，不会静默降级（独立原型 `fp8_cuda.py` 除外）；推理层（含 `decode_into`、`chunked_linear`）不支持反向传播，训练仅在 [train/fp8_sim.py](train/fp8_sim.py) 中提供伪量化模拟与紧凑半精度加速。
+- **4-bit 中批量融合核覆盖不均**：`NVFP4` 与 `MXFP4` 已完整支持融合 GEMV、融合 Tensor Core（`tc16/32/64` + `pipe64/128`）与大 `M` 直出分块 cuBLAS；`NF4 / INT4-Sym / INT4-Asym` 目前仅覆盖 `M=1..8` 融合 GEMV 与大 `M` 直出分块路径，缺少 `M=16..256` 中批量融合 Tensor Core 核，因此该区间延迟相对偏高。
+- **直出 cuBLAS 与双面板异步流水有触发条件**：私有严格 FP32 累加直出 cuBLAS（[tfp8/_blas.py](tfp8/_blas.py)）仅在无 bias、原生 FP16 输入输出、非确定性模式且 `min(M, N, K) ≥ 512`、`workspace_mb > 0` 时启用，带 bias 或 BF16/FP32 激活时会回退至带 FP32 暂存区的通用分块路径；双面板异步重叠（`_overlap_projection`）与转置解码目前主要针对 Turing（`sm_75`）与常见对齐维度调优，且在 CUDA Graph 捕获前须于同一设备与线程完成预热。
+- **无法突破原卡 FP16 Tensor Core 物理上限**：融合 GEMM（`warp64` / `pipe` / `gemm128`，约 45–65.5 TFLOPS）在超大 M 下仍低于 cuBLAS FP16（约 85–88 TFLOPS），大 M 需依赖有界直出 cuBLAS；同时最终计算仍跑在 FP16 Tensor Core（FP32 累加）上，大矩阵算力上限受制于原卡 FP16 算力，不等同于 Hopper / Ada / Blackwell 原生 FP8/FP4 的硬件倍速（尤其是 FP8→FP16 累加口径）。
+- **Windows/WDDM 小批量启动开销**：在 Windows/WDDM 共享桌面环境下，eager 模式的小层低 batch 调用仍对提交延迟与 P-state 爬频敏感，生产或稳定基准测试建议配合 `decode_into`（支持 `M=1..128` 复用输出缓冲）或 CUDA Graph。
+- **老架构依赖与实机验证范围**：GTX 10（Pascal）因 PyTorch CUDA 13.x 移除底层支持而必须使用独立 CUDA 12.6 环境，GTX 10 / GTX 16 均走 PyTorch 分块解码 + FP32 路径（优先解决显存容量而非算力）。全部融合核性能与长烤数据仅在单张共享使用的 **RTX 2080 Ti** 上实测；GTX 10/16 兼容路径已在 2080 Ti 强制跑通，RTX 30（`sm_86`）与 `sm_80 / sm_89` 已通过三组 CUDA 源码交叉编译，待对应实机进一步验证。
+- **社区 Checkpoint 格式未自动映射**：`FP8Linear.from_fp8_checkpoint` 仅校验 `dtype` 与 `scale` 形状，尚未内置适配 Hugging Face / vLLM / DeepSeek / ComfyUI 等外部 checkpoint 的专有 metadata 键名布局，加载前需按接口约定自行整理权重与缩放张量。
 
 ## 许可证
 
