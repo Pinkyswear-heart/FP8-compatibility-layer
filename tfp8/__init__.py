@@ -4,7 +4,7 @@ FP8 weights are stored as uint8 codes + f32 scales. Fused kernels decode to FP16
 while the portable PyTorch backend decodes tiles to FP32. It saves memory and bandwidth; it does not fake
 native FP8 throughput.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .config import FP8Config
 from .formats import (
