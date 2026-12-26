@@ -114,62 +114,76 @@ python -I gui_switcher.py                                          # 启动多�
 
 ## 原理
 
-### 1. FP8 是什么，以及为什么解码可以很便宜
+### 1. FP8 与 4-bit 的位级解码：为什么转译可以极便宜
 
-FP8 就是用 1 个字节表示一个浮点数。8 位怎么分给指数和尾数有两种常见约定：E4M3FN 指数少、精度高、范围小，适合权重和前向激活；E5M2 指数多、范围大、精度低，适合梯度这类动态范围大的量。
+低精度浮点权重常驻显存为紧凑整数码（FP8 为 `uint8`，4-bit 为每字节打包 2 个 nibble），运行时在寄存器内按位还原为 FP16，不需要昂贵的通用浮点除法或完整查表：
 
-关键在于：**FP16 也是指数在前、尾数在后的同构布局**，所以 FP8 转 FP16 不需要真的做浮点运算，只要把位搬到正确的位置上。E5M2 和 FP16 的指数 bias 都是 15，整体左移 8 位就得到对应的 FP16；E4M3FN 的 bias 是 7，差 8，补到指数字段上即可。
+- **FP8（`E4M3FN` / `E5M2`）**：FP16 同样是指数在前、尾数在后的同构布局。`E5M2` 与 FP16 指数 bias 均为 15，用 `__byte_perm` 直接左移 8 位即可无损映射；`E4M3FN` 的 bias 为 7（相差 8），内核先通过位运算把 7 位幅值直接拼成精确的 `值 / 256` 打包 `half2`（正规数、次正规数与 ±0 一次统一覆盖），再把 `256 × weight_scale` 合并进单次 `half2` 乘法（`dec4x4_e4m3`，NaN 码单独修补）。其余 5 种 FP8 格式（`E4M3FNUZ`、`E5M2FNUZ`、`E4M3-IEEE`、`E3M4`、`E2M5`）则使用 512 B 共享内存 LUT 缓存解码。
+- **4-bit（`NVFP4` / `MXFP4` / `NF4` / `INT4`）**：FP4 `E2M1` 的 16 个离散值对应的 FP16 位模式低字节恒为 `0x00`，内核（`decode4_e2m1`）仅用两条 `__byte_perm`（`PRMT`）指令即可无分支并行解出 4 个 nibble 的幅值与符号，不占用共享内存；`NF4` 的 16 档正态分位点码表则驻留在 `__shared__` 中，避免常量缓存 warp 串行化。
 
 ![FP8 的两种位布局及解码方式](docs/img/fp8-formats.svg)
 
-CUDA 内核对 E4M3FN 和 E5M2 用位运算解码，另外五种格式各自使用 256 项查找表。
+### 2. 核心思路：中小 M 片上融合解码 + 大 M 有界双面板异步流水
 
-### 2. 核心思路：解码发生在 kernel 内部
+常规的量化推理库通常是两步走：先用一个反量化 kernel 把整层低精度权重还原成完整的 FP16 矩阵写回显存，再调用 cuBLAS 做矩阵乘。这样显存里同时躺着压缩权重和完整 FP16 权重，**压缩带来的显存收益当场就还回去了**。
 
-常规的量化推理库通常是两步走：先用一个反量化 kernel 把 FP8 权重还原成完整的 FP16 张量写回显存，再调用 cuBLAS 做矩阵乘。这样确实能用上 Tensor Core，但显存里同时躺着 FP8 和 FP16 两份权重，**压缩带来的显存收益当场就还回去了**。
+本项目按矩阵规模采用两种显存受控策略，全程不生成完整的全层 FP16 权重：
 
-融合路径把解码放在矩阵乘 kernel 内部。每个线程块只解码自己要算的那一小块（tile），算完就丢。大矩阵还可选用下文的分块 cuBLAS 路径。
+- **中小 M（片上融合路径）**：解码完全发生在 GEMV / GEMM kernel 内部。每个线程块只解码当前 tile 所需的极小块权重，经寄存器或共享内存直接送入 `mma.sync.m16n8k8`（`FP8` 与 `NVFP4 / MXFP4` 均已实现 `tc16/32/64`、寄存器双缓冲流水 `pipe64/128` 及 `warp64` tile），算完即弃，零 FP16 全局写回。
+- **大 M（有界工作区 + 双面板异步流水）**：当计算密度足够高时，权重重复解码的成本反超单次写回，此时切到有界分块路径（默认 `workspace_mb = 32` MiB）：
+  1. **零共享内存寄存器转置解码**：解码核（`tfp8_dequant_e4m3_t`、`nvfp4_dequant_f16_t`、`w4_dequant_*_t`）按 `32×64` 分块，在 warp 内用 `__shfl_xor_sync(..., 4)` 和 `__byte_perm` 直接在寄存器中完成 2×2 转置，写出 `[K, n]` 布局供 cuBLAS 走更高效的 `NN` 路径，避免共享内存同步开销。
+  2. **双面板异步重叠（`_overlap_projection`）**：在同一个 32 MiB 工作区内划出两块互不重叠的面板（例如 `4096 = 1536 + 2560`），用辅助 CUDA Stream + 事件同步在主 Stream 执行当前面板 cuBLAS 矩阵乘的同时，异步解码下一块面板，将 ~142 µs 的解码耗时大部分隐藏在 GEMM 计算之后。
 
 ![常规反量化与融合解码的对比](docs/img/pipeline.svg)
 
-代价是同一块权重会被不同的线程块重复解码。这个代价是否划算取决于 M，也就是下面的选路。
+### 3. 缩放：从 FP8 2 的幂缩放到 4-bit 多级微缩块缩放
 
-### 3. 缩放：为什么不能直接存 FP8
-
-E4M3FN 的最大值只有 448，而且只有 3 位尾数。直接把权重塞进去，要么溢出，要么小值全被舍成 0。所以必须先除以一个缩放系数，把数值挪进 FP8 能表示的区间：
+低比特格式动态范围有限（`E4M3FN` 最大值 448、仅 3 位尾数；`FP4 E2M1` 仅 16 个码点、最大值 6）。直接量化会导致大值饱和截断或小值全部下溢为 0，因此必须配合缩放系数：
 
 ```
-scale = max|w| / FP8_MAX        # 默认向上取整到 2 的幂
-q     = RNE(clamp(w / scale, -FP8_MAX, FP8_MAX))
+scale = max|w| / MAX_VAL        # FP8 默认向上取整到 2 的幂
+q     = RNE(clamp(w / scale, -MAX_VAL, MAX_VAL))
 ```
 
-缩放系数**向上取整到 2 的幂**是有讲究的：乘除 2 的幂只动指数、不碰尾数，是无损的，因此量化和还原不会引入额外的舍入误差。
+- **FP8 缩放与粒度**：将 `scale` 向上取整到 2 的幂时，乘除只改动指数位而不影响尾数，不引入额外舍入误差。按需可在 `per-channel`（每输出通道 1 个缩放，开销最低）、`G=128`（每 128 个 K 维度一组，兼顾离群值）与 `MXFP8 (G=32)` 之间权衡。训练模拟实验证明缩放不可或缺——**完全不做缩放时，99.66% 的梯度直接下溢为 0，训练彻底停滞**。
+- **4-bit 多级块缩放与防下溢**：
+  - `NVFP4` 采用两级缩放：`G=16` 的 `E4M3FN` 局部块缩放 + 张量级 `FP32 s_global`。由于 `max(E2M1) × max(E4M3FN) = 6 × 448 = 2688 << 65504`，块缩放可在 FP16 内精确融合而不溢出；而可能极小的 `s_global` 不提前折进 FP16 权重，在融合核里于 FP32 累加完成后乘回，在大 M 直出路径则直接作为 `cublasGemmEx` 的 FP32 标量 `alpha` 应用，从根源避免 FP16 下溢。
+  - `MXFP4` 采用 `G=32` 的纯指数 `E8M0`（2 的幂）缩放；`NF4 / INT4-Sym / INT4-Asym` 采用 `G=32/64/128` 的 FP16 缩放（及非对称零点 `min`）。
+- **激活侧缩放（`TBF16` / `Online-TBF16`）**：Turing 没有原生 BF16 Tensor Core，面对 BF16 或 FP32 激活时，按行除以一个 2 的幂把行最大值挪入安全区间后再转 FP16 送入 Tensor Core，输出端再乘回行缩放系数，既保住 BF16 的动态范围，又吃到 FP16 Tensor Core 算力。
 
-缩放的粒度是个取舍：每个输出通道一个系数（per-channel）开销最小；每 128 个输入维度一个系数（per-K-group）更能对付局部离群值，但系数更多、kernel 里也更麻烦。训练模拟那张表最能说明缩放的必要性——**完全不做缩放时，99.66% 的梯度直接下溢为 0，训练彻底停滞**。
+### 4. 按 M 自适应选路与严格 FP32 累加直出
 
-激活侧还有一个独立的行缩放：每一行除以一个 2 的幂，把数值挪到远离 FP16 溢出的区间，这样 BF16 激活能安全地转成 FP16 去喂 Tensor Core（Turing 的 BF16 没有 Tensor Core 支持）。
-
-### 4. 三条计算路径
-
-同一个 `FP8Linear` 在不同 M 下走完全不同的 kernel，因为瓶颈不一样：M=1 时整层只读一遍权重，纯粹卡在显存带宽和 kernel 启动开销上；M 很大时计算量上来了，瓶颈变成算力。
+同一层在不同 batch 大小 `M` 下的硬件瓶颈完全不同，运行时会按 `M` 自动切换执行路径：
 
 ![按 M 选路](docs/img/paths.svg)
 
-这也解释了为什么 M ≥ 256 反而要退回「先展开再 cuBLAS」：这时解码只占总时间的 8% 左右，而自己写的 tile GEMM 实在追不上 cuBLAS。
+- **极小 M（`M = 1..8`，显存带宽与启动受限）**：走融合 GEMV 路径，用 `ld.global.cs` 流式缓存加载权重防止冲刷 L1/L2 中的激活向量；针对常见维度提供 `K=4096` `FIXED_K` 展开，并通过 `_FastCudaLauncher`、`decode_into`（扩展至 `M=1..128` 复用输出缓冲）和 CUDA Graph 压缩 Python/WDDM 启动开销。
+- **中小 M（`M = 9..512/1024`，融合 Tensor Core 路径）**：在片上完成解码与 `mma.sync.m16n8k8` 计算，包括紧凑 FP8 / `NVFP4` / `MXFP4` 的 `tc16/32/64`、寄存器双缓冲流水线 `pipe64/128`，以及针对 `M=512..1024` 优化的 `64×64` `warp64` tile（`4096² M=512` 已达 65.5 TFLOPS），无需整块解码工作区。
+- **大 M（有界分块 + 私有严格 FP32 直出 cuBLAS）**：通过 [tfp8/_blas.py](tfp8/_blas.py) 维护的私有 cuBLAS 句柄（启用 `CUBLAS_COMPUTE_32F` 与 `CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION`，显式置零 cuBLAS workspace），在**不放宽精度、严格保持 FP32 累加（`rel_l2 = 0.0`）**的前提下直接写出 FP16 输出，省去 FP32 中间累加暂存区和独立 epilogue kernel；再叠加零共享内存转置解码（`NN` 布局）、均衡切块宽度（`_balanced_width`，如 `11008 → 3712+3712+3584`）与双面板异步重叠，FP8 与全部 5 种 4-bit 格式均受益。
+- **老架构 / 无 NVRTC 回退**：GTX 10 / GTX 16（及无 NVRTC 或显式设置 `TFP8_FORCE_TORCH=1` 时）自动走 `portable_linear` 分块解码 + PyTorch FP32 路径，保持压缩常驻显存与数值正确性。
 
 #### 调整分块显存
 
-`FP8Config(workspace_mb=32)` 为单次分块推理设置 32 MiB 的工作区。对输入 `[M, K]` 和权重 `[N, K]`，运行时每次解码 `n` 个输出通道，再按 `m` 行输入复用这份权重。工作区共需 `2 × n × K + 4 × m × n` 字节。行缩放和偏置在写回输出时应用。NVFP4、MXFP4、NF4 和两种 INT4 的分块路径使用相同策略。
+`FP8Config(workspace_mb=32)` 为单次分块推理设置 32 MiB 的工作区上限（`NVFP4`、`MXFP4`、`NF4` 与两种 `INT4` 使用同一套 `chunked_linear` 预算机制）：
 
-调小工作区可降低显存峰值，也可能增加矩阵乘法次数。`workspace_mb=0` 保留最小分块模式，每块最多 64 个输出通道、256 行输入。预算不含输入、输出、激活转换、cuBLAS 内部缓冲或异常回退。并发调用各自使用工作区。
+- **直出路径（无 bias、无激活行缩放、FP16 输出）**：省去 FP32 累加暂存区，整块 `workspace_mb` 全部用于存放解码后的 FP16 权重切片（单块串行或双面板异步重叠）。
+- **通用分块路径（含 bias、BF16/FP32 激活行缩放、小工作区或回退）**：在同一预算内同时容纳 `[n, K]` 的 FP16 权重与 `[m, n]` 的 FP32 累加缓冲（共 `2 × n × K + 4 × m × n` 字节），再经融合 `epilogue_into` 一次性施加缩放、偏置并写回目标精度。
+
+调小工作区可进一步降低临时显存峰值，但会增加切块和矩阵乘次数；`workspace_mb=0` 保留最小分块模式（每块最多 64 输出通道、256 行输入）。预算不含输入、输出、激活转换或异常回退，并发调用各自独立持有工作区。
 
 在桌面控制台的单层实测中，**权重**显示模型存储开销，**临时峰值**显示预热后单次前向的 PyTorch 显存增量峰值扣除输出张量后的数值。FP8 的 NaN/Inf 检查只在前三次前向执行，因此预热后的测量不含检查耗时。
 
-### 5. 为什么主要省显存，不当算力卖
+### 5. 为什么本质仍受限于原卡 FP16 算力上限（但已逼近物理极限）
 
-Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最终送进计算单元的都是 FP16，**计算量和直接用 FP16 完全一样，还额外多了解码的开销**。能省的只有两样东西：权重占的显存（约 −44%），以及从显存搬运权重的带宽。
+Turing / Ampere 的 Tensor Core 硬件只认 FP16/BF16，不原生执行 FP8/FP4 指令。因此无论转译内核如何优化，最终送入计算单元的仍是 FP16（配合严格 FP32 累加），**理论上限不可能超过该卡自身纯 FP16 Tensor Core 的算力天花板**。
 
-带宽是能换成速度的，但只在权重确实压着带宽的时候。M=1 时底层权重层（43–48 MB）已经跑到 1.32–1.53× 于 FP16 cuBLAS，小层（≤16 MB）只能到 0.86–1.01×（单次 kernel 提交约 28 µs 的地板），M≥4 则基本打平——那时 cuBLAS 自己也能吃满带宽。所以这个项目的定位仍然是**让放不下的模型能放下**：显存是它交付的东西，速度是顺带的，且只在一段 M 区间里成立。
+真正可兑现的收益集中在三件事：
+
+1. **显存容量**：FP8 将权重显存压缩约 44%–50%，4-bit 压缩 72%–73%，让原本 OOM 的 14B LLM、SD3.5-Large、FLUX.1-dev 能够零 Offload 留在 11 GB 显存内完整运行。
+2. **带宽换速度（低并发 / 小 M）**：在 `M=1` 逐 token 解码这类显存带宽受限场景中，权重读取量减半（FP8）或缩至约四分之一（4-bit）可直接转化为提速（单层大矩阵 `M=1` 上 4-bit 可达 FP16 cuBLAS 的 3× 以上，1B Llama CUDA Graph 解码 `NVFP4/MXFP4` 反超 FP8 ~10%）。
+3. **极低转译损耗（大 M 计算受限）**：早期分块方案因显式反量化、FP32 暂存和 epilogue 会损失 25%–35% 的大矩阵算力；当前版本借助私有严格 FP32 直出 cuBLAS、零共享内存转置与双面板异步流水重叠，已把大矩阵转译开销压缩到 **3%–5%**——在 366 W RTX 2080 Ti 上，`4096³` 持续 FP8 算力达 **83.7–85.6 TFLOPS**（占同卡纯 FP16 cuBLAS 88.1 TFLOPS 的 **95%–97%**，`rel_l2 = 0.0`），4-bit 同样达到 **80.6–83.7 TFLOPS**。
+
+因此本项目的定位依然务实：**核心交付“放得下 + 不降累加精度”，并在小 M 兑现带宽提速、在大 M 把转译代价压到接近原生 FP16 上限**。
 
 ### 参考资料
 
@@ -177,12 +191,13 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 |---|---|---|
 | 1. 格式 | [FP8 Formats for Deep Learning](https://arxiv.org/abs/2209.05433)（Micikevicius 等，2022） | E4M3 / E5M2 两种格式的定义，以及“前向用 E4M3、梯度用 E5M2”的依据 |
 | 1. 格式 | [PyTorch 文档：`torch.float8_e4m3fn` / `float8_e5m2`](https://docs.pytorch.org/docs/stable/tensor_attributes.html) | 本项目逐位对照的参考实现 |
-| 3. 缩放 | [Microscaling Data Formats for Deep Learning](https://arxiv.org/abs/2310.10537)（Rouhani 等，2023） | 按 32 个元素一组、UE8M0（2 的幂）scale 的 block 缩放，对应本项目的 block32 / K-group 模式 |
+| 1、3. 缩放 | [Microscaling Data Formats for Deep Learning](https://arxiv.org/abs/2310.10537)（Rouhani 等，2023） | MXFP8 / MXFP4 的块缩放（UE8M0 2 的幂 scale）规范来源 |
 | 3. 缩放 | [FP8 versus INT8 for efficient deep learning inference](https://arxiv.org/abs/2303.17951)（van Baalen 等，2023） | FP8 与 INT8 推理精度的对比 |
 | 2、4. 融合解码 | [MARLIN](https://arxiv.org/abs/2408.11743)（Frantar 等，2024） | 同类思路：低比特权重常驻显存，在 kernel 内解码后喂 Tensor Core，用于 LLM 推理 |
-| 2、4. kernel 实现 | [CUDA C++ Programming Guide：Warp Matrix Functions (WMMA)](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#wmma) | 融合 GEMM 使用的 Tensor Core 接口 |
-| 2、4. kernel 实现 | [NVRTC 文档](https://docs.nvidia.com/cuda/nvrtc/index.html) | 运行时编译 kernel、不依赖 nvcc 的方式 |
-| 5. 硬件 | [NVIDIA Transformer Engine](https://github.com/NVIDIA/TransformerEngine) | 在原生支持 FP8 的硬件（Hopper 及以后）上的 FP8 实现，可作为本项目所模拟对象的对照 |
+| 2、4. kernel 实现 | [CUDA C++ Programming Guide：Warp Matrix Functions / PTX MMA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-instructions) | 融合 GEMM 使用的 `mma.sync` Tensor Core 指令与 warp 级 shuffle 规范 |
+| 4. cuBLAS 直出 | [cuBLAS Documentation：`cublasGemmEx` & Math Mode](https://docs.nvidia.com/cuda/cublas/index.html#cublasgemmex) | 私有句柄严格 FP32 累加（`CUBLAS_COMPUTE_32F` + 禁止降精度归约）与标量 `alpha` 接口 |
+| 2、4. 编译 | [NVRTC 文档](https://docs.nvidia.com/cuda/nvrtc/index.html) | 运行时编译 kernel、不依赖 nvcc 的方式 |
+| 5. 硬件对照 | [NVIDIA Transformer Engine](https://github.com/NVIDIA/TransformerEngine) | 在原生支持 FP8/FP4 的硬件（Hopper / Ada / Blackwell）上的实现，可作对照 |
 
 这些资料说明的是思路的来源，不代表本项目复现了其中任何一个实现。
 
@@ -267,9 +282,9 @@ Turing 的 Tensor Core 只认 FP16，不认 FP8。所以无论怎么优化，最
 ## 已知限制
 
 - `tfp8` 目前只支持 **W8A16**。W8A8 激活、FP8 KV Cache 会显式报 `NotImplementedError`，不会静默降级。
-- `MXFP4 / NF4 / INT4` 目前实现了 `M=1` GEMV 与大 `M` chunked 路径，尚未补齐类似 `NVFP4` 的融合 `tc16/tc32` 中批量 Tensor Core 核，因此 `M=16` 延迟偏高。
-- 融合 GEMM 是教学级 tile 实现（约 19–21 TFLOPS），远低于 cuBLAS FP16（约 76 TFLOPS）。M 大时默认走 chunked 路径。
-- 在 Windows/WDDM 上，经 ctypes 启动一次 kernel 就要约 28 µs，小层（≤16 MB）的 decode 只能达到 FP16 cuBLAS 的 0.86–1.01×。
+- `NF4 / INT4-Sym / INT4-Asym` 目前实现了 `M=1..8` 融合 GEMV 与大 `M` 直出分块路径，尚未补齐类似 `NVFP4 / MXFP4` 的融合 `tc16/32/64` 与 `pipe64/128` 中批量 Tensor Core 核，因此 `M=16..128` 区间延迟偏高。
+- 融合 GEMM（`warp64` / `pipe` / `gemm128`，约 45–65.5 TFLOPS）在超大 M 下仍低于 cuBLAS FP16（约 85–88 TFLOPS），因此大 M 默认走有界双面板直出 cuBLAS 路径。
+- 在 Windows/WDDM 上，eager 模式下的小层单 token 调用仍对 kernel 提交延迟敏感（建议配合 `decode_into` 或 CUDA Graph 获得稳定低延迟）。
 - `FP8Linear.from_fp8_checkpoint` 只校验 dtype 和 scale 形状，还没有对接任何社区 checkpoint 的真实 metadata 布局。
 - **性能数据只在单张共享使用的 RTX 2080 Ti 上测过。** 即使在 2080 Ti 上，绝对耗时会受外部负载和时钟状态影响，比值更有参考价值。
 
